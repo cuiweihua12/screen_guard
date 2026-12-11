@@ -33,8 +33,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "min_size": 40,
         },
         "mediapipe": {
-            "model_selection": 0,
+            # 留空 = 自动定位 screen_guard/data/blaze_face_short_range.tflite
+            "model_path": "",
+            # VIDEO：连续帧模式（带帧间跟踪，推荐）；IMAGE：每帧独立检测
+            "running_mode": "VIDEO",
+            # 置信度阈值，越高越保守（漏检多、误检少）
             "min_detection_confidence": 0.5,
+            # 仅 mediapipe 0.10.x 的旧 solutions 接口使用：0=近距模型，1=全距模型
+            "model_selection": 0,
         },
     },
     "decision": {

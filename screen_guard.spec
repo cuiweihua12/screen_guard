@@ -11,6 +11,8 @@
 
 import os
 
+from PyInstaller.utils.hooks import collect_all
+
 # 打包形态开关：默认单个 exe；设置环境变量 SG_ONE_FILE=0 可打文件夹版（启动更快、最不易闪退）
 ONE_FILE = os.environ.get("SG_ONE_FILE", "1").strip() != "0"
 
@@ -28,6 +30,14 @@ _own_cascade = os.path.join(
 )
 if os.path.exists(_own_cascade):
     datas.append((_own_cascade, "screen_guard/data"))
+
+# 1b) MediaPipe 深度学习人脸模型（BlazeFace 近距模型）。
+#     这是默认后端的必需文件，缺了它程序会退回 Haar 级联后端。
+_own_model = os.path.join(
+    SPECPATH, "screen_guard", "data", "blaze_face_short_range.tflite"
+)
+if os.path.exists(_own_model):
+    datas.append((_own_model, "screen_guard/data"))
 
 # 2) opencv 自带的分类器目录，能收集就一并带上作为兜底
 try:
@@ -57,10 +67,28 @@ hiddenimports = [
     "pywintypes",
 ]
 
+# 4) MediaPipe：原生扩展（.pyd + 动态库）加大量数据文件，静态分析扫不全，
+#    必须整体收集；mediapipe.tasks 的各子模块也要显式带上，
+#    否则打包后运行时会报 "无法 import mediapipe.tasks"。
+try:
+    _mp_datas, _mp_binaries, _mp_hidden = collect_all("mediapipe")
+    datas += _mp_datas
+    binaries += _mp_binaries
+    hiddenimports += _mp_hidden
+except Exception as _mp_exc:  # mediapipe 没装时不阻塞打包（退回 Haar 版）
+    print("[spec] 未收集 mediapipe：%s" % _mp_exc)
+
+hiddenimports += [
+    "mediapipe.tasks",
+    "mediapipe.tasks.python",
+    "mediapipe.tasks.python.vision",
+    "mediapipe.tasks.python.vision.face_detector",
+]
+
 # 用不到的重量级库，剔除以缩小体积。
 # 不要排除 numpy —— cv2 依赖它。
+# 也不要排除 matplotlib —— 它是 mediapipe 的声明依赖，排除后 mediapipe 可能导入失败。
 excludes = [
-    "matplotlib",
     "tkinter",
     "PyQt5",
     "PyQt6",
@@ -70,7 +98,6 @@ excludes = [
     "pandas",
     "scipy",
     "pytest",
-    "mediapipe",  # 可选后端，默认不打进去；要启用见 README
 ]
 
 a = Analysis(

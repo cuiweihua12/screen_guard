@@ -16,8 +16,10 @@
       "min_size": 20
     },
     "mediapipe": {
-      "model_selection": 0,
-      "min_detection_confidence": 0.5
+      "model_path": "",
+      "running_mode": "VIDEO",
+      "min_detection_confidence": 0.5,
+      "model_selection": 0
     }
   },
   "decision": {

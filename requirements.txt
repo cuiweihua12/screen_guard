@@ -1,10 +1,16 @@
 # 注意：OpenCV 5.x 已移除 cv2.data 与 cv2.CascadeClassifier，
-# 而本程序的人脸检测正是基于 Haar 级联（cv2.CascadeClassifier）。
+# 而本程序的人脸检测兜底后端（Haar 级联）正是基于 cv2.CascadeClassifier。
 # 实测在 5.1.0 下会直接报 "module 'cv2' has no attribute 'CascadeClassifier'"，
 # 因此这里必须锁死在 4.x，不要放开上限。
-opencv-python>=4.8,<5
+#
+# mediapipe 依赖 opencv-contrib-python；opencv-python 与 opencv-contrib-python
+# 都提供同一个 cv2 模块，同时安装会互相覆盖，所以这里统一只用 contrib 版
+# （它包含 opencv-python 的全部功能）。
+opencv-contrib-python>=4.8,<5
 numpy>=1.24
 pywin32>=306; platform_system == "Windows"
 
-# 可选后端：更准更快，但要求 64 位 Python 3.9~3.12（3.13 暂时没有官方轮子）
-# mediapipe>=0.10.9
+# 深度学习人脸检测后端（默认启用）：比 Haar 级联更抗遮挡、更少把水杯/手误判成人脸。
+# 1.x 只提供新版 Tasks 接口，本程序已适配；模型文件随程序分发，
+# 位置：screen_guard/data/blaze_face_short_range.tflite
+mediapipe==1.3.0

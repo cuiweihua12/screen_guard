@@ -409,6 +409,13 @@ def run_selftest() -> int:
     _report("Haar 分类器", lambda: __import__(
         "screen_guard.detector", fromlist=["HaarFaceDetector"]
     ).HaarFaceDetector().name)
+    _report("MediaPipe 模型", lambda: (
+        __import__("screen_guard.detector", fromlist=["find_model_path"]).find_model_path()
+        or "未找到（会退回 Haar 后端）"
+    ))
+    _report("MediaPipe 后端", lambda: __import__(
+        "screen_guard.detector", fromlist=["MediaPipeTasksFaceDetector"]
+    ).MediaPipeTasksFaceDetector().name)
     _report("窗口操作模块", lambda: "IS_WINDOWS=%s" % winwin.IS_WINDOWS)
 
     def _snapshot_report() -> str:

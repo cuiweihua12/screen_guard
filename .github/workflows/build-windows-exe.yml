@@ -33,6 +33,13 @@ jobs:
           python -m pip install pyinstaller
           python -m pip list
 
+      - name: 真实人脸检测验证（MediaPipe 后端）
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python verify_backend.py tests/portrait.jpg 1
+
       - name: 打包（单文件版）
         shell: pwsh
         run: |

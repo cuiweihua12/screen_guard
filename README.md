@@ -1,18 +1,35 @@
 # Screen Guard
 
-检测到有人看向你的屏幕时，自动把 **IntelliJ IDEA** 拉到前台并最小化你原来在看的窗口，
-结束后台监控时再可选恢复。
+检测到有人看向你的屏幕时，自动把 **IntelliJ IDEA** 拉到前台并最小化你原来在看的窗口。
+默认使用 **MediaPipe BlazeFace 深度学习模型**做人脸检测，比纯 Haar 级联更抗遮挡、更少误检。
 
 ## 工作原理
 
 1. 摄像头按设定频率抓帧（本配置已设为 **3 fps** 常驻低占用档）；
-2. 每帧做一次人脸检测，结果按**关注区域**和**最小人脸宽度**过滤，滤掉远处路过的人和背景照片；
-3. **连续**若干帧都命中才认定"有人在看"（防抖），触发切换；
+2. 每帧做一次人脸检测（默认 MediaPipe BlazeFace 模型），结果按**关注区域**和
+   **最小人脸宽度**过滤，滤掉远处路过的人和背景照片；
+3. **连续**命中够久（默认 0.6 秒）才认定"有人在看"，触发切换；
 4. 人脸消失**持续够久**（默认 2.5 秒）才解除告警，挡住喝水、遮眼、转头这类瞬时丢脸；
    解除后默认**不自动切回**原窗口（`action.restore_on_clear` 为 false）。
 
 笔记本自带的前置摄像头朝向使用者本人，通常拍不到自己，所以"画面里出现人脸"基本就等于
 身后有人。如果你用的是外接摄像头（朝向你），把 `decision.min_faces` 调到 2 更稳。
+
+## 人脸检测后端
+
+程序内置三种后端，`detector.backend` 为 `auto` 时按下面的顺序逐个尝试，**谁先能跑起来就用谁**：
+
+| 后端 | 说明 | 对遮挡的表现 | 常驻内存 |
+| --- | --- | --- | --- |
+| **mediapipe**（默认） | MediaPipe Tasks + BlazeFace 近距模型，深度学习 | 遮住一只眼、喝水、手挡下巴仍能检出 | 约 160 MB |
+| mediapipe（solutions 接口） | 仅 mediapipe 0.10.x 提供，1.x 已删除，作老版本兼容 | 同上 | 约 160 MB |
+| haar | OpenCV 自带 Haar 级联，零额外模型 | 遮住部分就整张脸丢失，杯子/手容易误判 | 约 66 MB |
+
+改回只用人脸 Haar：把 `detector.backend` 改成 `"haar"`。
+只想用 MediaPipe、不要兜底：改成 `"mediapipe"`（不可用时会直接报错，便于发现问题）。
+
+BlazeFace 模型文件随程序分发，位置 `screen_guard/data/blaze_face_short_range.tflite`（约 224 KB），
+不需要联网下载。
 
 ## 环境要求
 
@@ -29,13 +46,14 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-想让检测更准，可以再装可选后端（要求 64 位 Python 3.9~3.12）：
+`requirements.txt` 已经包含 `mediapipe==1.3.0`，装完即默认启用深度学习后端，无需额外步骤。
 
-```bat
-pip install mediapipe
-```
-
-装了就用 MediaPipe，没装自动退回 OpenCV 自带的 Haar 检测，功能一样只是精度略低。
+> `opencv-python` 与 `opencv-contrib-python` 都提供同一个 `cv2` 模块、同时安装会互相覆盖。
+> mediapipe 依赖 contrib 版，所以本工程统一只装 `opencv-contrib-python<5`（它包含
+> `opencv-python` 的全部功能），不要另外再装 `opencv-python`。
+>
+> 另外必须锁在 OpenCV **4.x**：5.x 移除了 `cv2.data` 与 `cv2.CascadeClassifier`，
+> 会让 Haar 兜底后端和分类器定位直接失败。
 
 ## 运行
 
@@ -67,13 +85,13 @@ python -m PyInstaller --clean --noconfirm screen_guard.spec
   产物变成 `dist\screen_guard\` 文件夹，整个文件夹一起拷走即可。
 - **配置必须和 exe 放在一起**：exe 读的是自己所在目录下的 `config.json`；找不到就自动生成一份默认配置并
   在日志里提示你去改（注意默认配置是 640×480 / 8 fps 的通用值，不是低占用预设）。
-- 想连可选后端 MediaPipe 一起打包：先 `pip install mediapipe`，再把 spec 里 `excludes` 中的 `"mediapipe"` 删掉
-  重新打包（体积会明显变大）。
+- **MediaPipe 已经默认打进包**：spec 里用 `collect_all("mediapipe")` 整体收集它的原生库与数据文件，
+  并把 `screen_guard/data/blaze_face_short_range.tflite` 一起带上。这两处别删，删了会退回 Haar 后端。
 - 双击运行会带一个控制台窗口，用来看日志、按 **Ctrl+C** 退出。想完全无窗口，把 spec 里两处 `console=True`
   改成 `console=False`，代价是没有日志、也没有退出入口。
 - **pywin32 必须打进包里**：spec 已经把 `win32gui/win32api/win32con/win32process` 写进 `hiddenimports`，
   别删掉，否则打包后切窗口会失效。
-- 体积约 80–120 MB，主要是 OpenCV 和 Python 运行时，属正常。
+- 体积约 **200–260 MB**（含 MediaPipe 与 OpenCV），属正常；只打 Haar 版可去掉 mediapipe，约 80–120 MB。
 
 ## 不想在本机装 Python？用 GitHub 免费云端打包
 
@@ -84,9 +102,13 @@ python -m PyInstaller --clean --noconfirm screen_guard.spec
 2. 把 `screen_guard` 目录里的**全部文件**（注意包含隐藏目录 `.github`）用网页的
    "Add file → Upload files" 拖上去，点 Commit。
 3. 点仓库顶部的 **Actions** 标签，左侧选 **打包 Windows exe**，再点右侧 **Run workflow**。
-4. 等 3–5 分钟，点进这次运行记录，页面底部 **Artifacts** 里下载 `screen_guard-windows`，
+4. 等 5–8 分钟，点进这次运行记录，页面底部 **Artifacts** 里下载 `screen_guard-windows`，
    解压后就是 `screen_guard.exe` 和 `config.json`。
 5. 在本地改好 `config.json` 里的 `idea_exe` 和 `idea_title_keywords`，跟 exe 放同一目录即可运行。
+
+工作流里带一步**真实检测验证**：在云端 Windows 上加载 `tests/portrait.jpg`，
+用 MediaPipe 后端跑一次检测并断言能检出人脸。这样"装上了却跑不起来"会在打包阶段就暴露，
+不会等你下载到 exe 才发现。
 
 几个要点：
 
@@ -121,6 +143,7 @@ python -m screen_guard --list-windows
 | `camera.fps` | 3 | 更省电、发热更低，但反应变慢；最低建议 2 | 反应更快，CPU 占用升高，一般不用超过 5 |
 | `camera.width`/`height` | 320/240 | 降到 160/120 更省，但小脸更容易漏 | 升到 640/480 看得更远更准，占用约翻 4 倍 |
 | `detector.haar.min_size` | 20 | 能认出更小、更远的脸，但更容易误报 | 只认近处的大脸，远处路过的人被忽略 |
+| `detector.mediapipe.running_mode` | `VIDEO` | —— | 改成 `IMAGE` 变成每帧独立检测，略慢、无帧间跟踪，一般不必要 |
 
 ### 二、想让它更准（减少误切 / 漏切）
 
@@ -128,8 +151,9 @@ python -m screen_guard --list-windows
 | --- | --- | --- |
 | `decision.min_faces` | 2 | **本人在镜头前时**保持 2（出现第二张脸才切）；用外接显示器、拍不到自己时改成 1 |
 | `detector.min_face_width_ratio` | 0.08 | **误切**（身后远处有人就触发）→ 调到 0.12~0.15；**漏切**（人凑近了没反应）→ 调到 0.05 |
+| `detector.mediapipe.min_detection_confidence` | 0.5 | 仍把水杯、照片误判成人脸 → 调到 0.6~0.7；远处的人检不到 → 调到 0.35~0.45 |
 | `decision.trigger_sec` | 0.6 | 一晃而过就误切 → 调到 0.8~1.0（更迟钝、更稳）；觉得反应慢 → 调到 0.3 |
-| `decision.clear_sec` | 2.5 | **喝水、遮一只眼就被判"人走了"** → 调到 **3.0**；人走开迟迟不恢复 → 调到 1.5 |
+| `decision.clear_sec` | 2.5 | 短暂丢脸就被判"人走了" → 调到 **3.0**；人走开迟迟不恢复 → 调到 1.5 |
 | `decision.cooldown_sec` | 6 | 模式来回横跳 → 调到 10~15；想立刻再触发 → 调到 2~3 |
 | `detector.region` | 全屏 | 只盯座位正前方可收窄，如只看画面中间 60%：`[0.2, 0.1, 0.8, 0.9]`（顺序 左、上、右、下，0~1） |
 
@@ -155,6 +179,7 @@ python -m screen_guard --list-windows
 | --- | --- | --- |
 | `camera.width` / `camera.height` | 320 × 240 | 分辨率减半，单帧计算量约降到 1/4 |
 | `camera.fps` | 3 | 每秒采样 3 帧，占用与发热显著下降 |
+| `detector.backend` | `auto` | 优先用 MediaPipe 深度学习模型，装不上才退回 Haar |
 | `detector.haar.min_size` | 20 | 像素参数，随分辨率同比下调，避免降分辨率后漏检 |
 | `decision.trigger_sec` | 0.6 | 命中持续 0.6 秒才切换；按秒配置，改帧率不用同步改参数 |
 | `decision.clear_sec` | 2.5 | 人脸消失持续 2.5 秒才解除，挡住喝水/遮眼/转头这类瞬时丢脸 |
@@ -186,7 +211,7 @@ screen_guard.exe --preview         预览摄像头画面与人脸框，方便看
 screen_guard.exe --simulate        不接摄像头、不切窗口，只打印判定过程
 screen_guard.exe --list-windows    列出全部窗口：句柄、进程名、类名、是否最小化/前台、标题；被排除的覆盖层会标注
 screen_guard.exe --find-idea       打印自动搜索到的 idea64.exe 路径
-screen_guard.exe --selftest        检查依赖、摄像头检测模型、窗口模块能否加载
+screen_guard.exe --selftest        检查依赖、MediaPipe 模型与后端、Haar 分类器、窗口模块能否加载
 ```
 
 源码运行时把 `screen_guard.exe` 换成 `python -m screen_guard`。
@@ -200,8 +225,10 @@ screen_guard.exe --selftest        检查依赖、摄像头检测模型、窗口
 - **检测到了但没切过去、IDEA 只在任务栏闪**：先 `screen_guard.exe --diag`，再用 `--list-windows`
   确认 IDEA 的进程名、类名和标题。若机器装了企业管控软件，注意诊断里的**覆盖层**提示——
   屏幕水印是寄宿在 `idea64.exe` 进程里的透明窗口，新版已自动排除，不会再切到它上面。
-- **误触发**（身后没人也切）：调大 `min_face_width_ratio`、增大 `trigger_frames`、缩小 `region`。
+- **误触发**（身后没人也切）：调大 `min_face_width_ratio`、提高 `min_detection_confidence`、缩小 `region`。
 - **该切没切**（人来了没反应）：调小 `haar.min_size`，或把 `decision.min_faces` 改成 1，建议先 `--preview` 观察。
+- **想确认当前用的是哪个后端**：跑 `--selftest`，会打印 MediaPipe 模型路径与后端名称；
+  或看启动日志里的"人脸检测后端：xxx"。
 - **摄像头打不开**：确认没被其它程序（视频会议、相机应用）占用；语音会议不占摄像头，不受影响。
 - **程序异常退出**：exe 同目录会留下 `screen_guard_crash.log`，把它发出来即可定位。
 
@@ -213,10 +240,15 @@ screen_guard/
 │   ├── __init__.py
 │   ├── __main__.py         python -m screen_guard 入口
 │   ├── config.py           配置读取与默认值
-│   ├── detector.py         Haar / MediaPipe 两种人脸检测后端
+│   ├── detector.py         人脸检测后端：MediaPipe Tasks / solutions / Haar
 │   ├── decision.py         判定状态机（纯逻辑）
 │   ├── winwin.py           Windows 窗口查找 / 激活 / 最小化
+│   ├── data/               随程序分发的模型文件
+│   │   ├── blaze_face_short_range.tflite   MediaPipe 人脸模型（默认后端用）
+│   │   └── haarcascade_frontalface_default.xml  Haar 分类器（兜底后端用）
 │   └── app.py              主循环与事件处理
+├── tests/
+│   └── portrait.jpg        云端打包流程用来做真实检测验证的测试人脸图
 ├── config.json             用户配置
 ├── requirements.txt        依赖
 ├── run.bat                 一键启动（源码方式）
