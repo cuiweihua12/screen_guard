@@ -41,6 +41,10 @@ class ScreenGuard:
         self._stop = threading.Event()
         self._action_lock = threading.Lock()
         self._prev_hwnd = 0
+        # 动作队列必须在任何线程启动前就建好，否则 worker 第一次 get() 就会抛
+        # AttributeError（历史版本曾因此一触发就崩）。
+        self._action_queue: "queue.Queue" = queue.Queue()
+        self._action_worker: Optional[threading.Thread] = None
 
     # ---------------- 摄像头 ----------------
     def _open_camera(self, cv2):
@@ -105,13 +109,29 @@ class ScreenGuard:
 
     # ---------------- 事件处理（单线程动作队列） ----------------
     def _start_action_worker(self) -> None:
+        # 幂等：队列已在 __init__ 建好，线程只启动一次，重复调用不另开线程。
+        if self._action_worker is not None and self._action_worker.is_alive():
+            return
         thread = threading.Thread(target=self._action_worker_loop, daemon=True)
+        self._action_worker = thread
         thread.start()
 
+    def _stop_action_worker(self) -> None:
+        if self._action_worker is None:
+            return
+        self._action_queue.put(None)
+        self._action_worker.join(timeout=2.0)
+        self._action_worker = None
+
     def _action_worker_loop(self) -> None:
-        while True:
-            task = self._action_queue.get()
+        while not self._stop.is_set():
+            try:
+                # 用超时轮询而不是阻塞 get()，保证退出时线程能及时结束。
+                task = self._action_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
             if task is None:
+                self._action_queue.task_done()
                 return
             try:
                 task()
@@ -266,9 +286,11 @@ class ScreenGuard:
         except KeyboardInterrupt:
             LOG.info("收到退出信号，停止监控")
         finally:
+            self._stop.set()
             cap.release()
             if self.detector:
                 self.detector.close()
+            self._stop_action_worker()
             if self.runtime_cfg.get("show_preview"):
                 try:
                     cv2.destroyAllWindows()
