@@ -66,18 +66,21 @@ def _deep_update(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, An
     return base
 
 
-def default_config_path() -> str:
-    """默认 config.json 的位置。
+def app_dir() -> str:
+    """程序所在目录。
 
-    源码运行时在包目录的上一级；用 PyInstaller 打包成 exe 后
-    （sys.frozen 为真），改为 exe 自身所在目录，这样用户改的就是
-    和 exe 放在一起的那份 config.json，而不是解压到临时目录里的副本。
+    源码运行时是包目录的上一级；用 PyInstaller 打包成 exe 后
+    （sys.frozen 为真），改为 exe 自身所在目录。日志、崩溃记录都写到这里，
+    保证用户看到的就是和 exe 放在一起的那份文件。
     """
     if getattr(sys, "frozen", False):
-        base = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    return os.path.join(base, "config.json")
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def default_config_path() -> str:
+    """默认 config.json 的位置：程序所在目录下的 config.json。"""
+    return os.path.join(app_dir(), "config.json")
 
 
 def load_config(path: Optional[str] = None) -> Dict[str, Any]:

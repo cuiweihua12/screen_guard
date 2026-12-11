@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+
+# PyInstaller 中间产物与输出
+build/
+build_onefile/
+build_onedir/
+dist/
+dist_onefile/
+dist_onedir/
+*.spec.bak

@@ -31,22 +31,77 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller
+          python -m pip list
 
-      - name: 打包成 exe
+      - name: 打包（单文件版）
         shell: pwsh
-        run: python -m PyInstaller --clean --noconfirm screen_guard.spec
+        run: |
+          $env:SG_ONE_FILE = "1"
+          python -m PyInstaller --clean --noconfirm --distpath dist_onefile --workpath build_onefile screen_guard.spec
 
-      - name: 把 config.json 复制到产物目录
+      - name: 打包（文件夹版）
         shell: pwsh
-        run: Copy-Item config.json dist\config.json -Force
+        run: |
+          $env:SG_ONE_FILE = "0"
+          python -m PyInstaller --clean --noconfirm --distpath dist_onedir --workpath build_onedir screen_guard.spec
 
-      - name: 上传 exe 产物
+      - name: 冒烟测试（在真实 Windows 上运行产物）
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          $ErrorActionPreference = "Continue"
+          Copy-Item config.json dist_onefile\config.json -Force
+          Copy-Item config.json dist_onedir\screen_guard\config.json -Force
+
+          $exe1 = "dist_onefile\screen_guard.exe"
+          $exe2 = "dist_onedir\screen_guard\screen_guard.exe"
+
+          Write-Host "========== 单文件版：自检 =========="
+          & $exe1 --selftest
+          $c1 = $LASTEXITCODE
+
+          Write-Host "========== 单文件版：模拟运行 =========="
+          & $exe1 --simulate
+          $c2 = $LASTEXITCODE
+
+          Write-Host "========== 文件夹版：自检 =========="
+          & $exe2 --selftest
+          $c3 = $LASTEXITCODE
+
+          Write-Host "退出码： selftest=$c1  simulate=$c2  onedir_selftest=$c3"
+
+          Write-Host "---------- 运行日志（如产生） ----------"
+          foreach ($f in @(
+            "dist_onefile\screen_guard.log",
+            "dist_onefile\screen_guard_crash.log",
+            "dist_onedir\screen_guard\screen_guard.log",
+            "dist_onedir\screen_guard\screen_guard_crash.log")) {
+            if (Test-Path $f) { Write-Host "### $f"; Get-Content $f }
+          }
+
+          Write-Host "---------- PyInstaller 缺失模块警告 ----------"
+          foreach ($f in @("build_onefile\screen_guard\warn-screen_guard.txt")) {
+            if (Test-Path $f) { Get-Content $f | Select-String -Pattern "missing module named" | Select-Object -First 60 }
+          }
+
+          if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0) {
+            throw "冒烟测试失败： selftest=$c1 simulate=$c2 onedir_selftest=$c3"
+          }
+
+      - name: 上传单文件版
         uses: actions/upload-artifact@v4
         with:
-          name: screen_guard-windows
-          # 同时覆盖单文件版和文件夹版两种产物形态，缺哪种都不会报错
+          name: screen_guard-exe-onefile
           path: |
-            dist/screen_guard.exe
-            dist/screen_guard/
-            dist/config.json
+            dist_onefile/screen_guard.exe
+            dist_onefile/config.json
+          if-no-files-found: error
+
+      - name: 上传文件夹版
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen_guard-exe-folder
+          path: |
+            dist_onedir/screen_guard/
           if-no-files-found: error

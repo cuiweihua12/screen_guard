@@ -10,6 +10,7 @@ PyInstaller 需要一个顶层脚本作为入口，见 screen_guard.spec。
 
 import os
 import sys
+import time
 import traceback
 
 
@@ -29,6 +30,9 @@ def _write_crash_log(text: str) -> None:
 
 
 def _run() -> int:
+    _write_crash_log("===== 启动 %s（pid=%d） =====" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
+
     try:
         interactive = bool(sys.stdin) and sys.stdin.isatty()
     except Exception:
@@ -58,7 +62,10 @@ def _run() -> int:
             try:
                 input("按回车键关闭窗口…")
             except Exception:
-                pass
+                time.sleep(15)
+        else:
+            # 无法交互时也停留一会儿，避免窗口一闪而过看不到报错
+            time.sleep(15)
     return code
 
 

@@ -11,8 +11,11 @@
 
 import os
 
-# 打包形态开关：True 单个 exe，False 文件夹。文件夹版启动更快。
-ONE_FILE = True
+# 打包形态开关：默认单个 exe；设置环境变量 SG_ONE_FILE=0 可打文件夹版（启动更快、最不易闪退）
+ONE_FILE = os.environ.get("SG_ONE_FILE", "1").strip() != "0"
+
+# UPX 压缩在 Windows 上会破坏 OpenCV 等自带的 DLL，是"双击闪退"的常见根因，务必关掉
+USE_UPX = False
 
 datas = []
 # 把 OpenCV 自带的 Haar 人脸分类器一并打进去，避免运行时找不到 xml
@@ -33,6 +36,7 @@ hiddenimports = [
     "win32con",
     "win32gui",
     "win32process",
+    "win32timezone",
     "pywintypes",
 ]
 
@@ -78,7 +82,7 @@ if ONE_FILE:
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
-        upx=True,
+        upx=USE_UPX,
         upx_exclude=[],
         runtime_tmpdir=None,
         console=True,
@@ -98,7 +102,7 @@ else:
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
-        upx=True,
+        upx=USE_UPX,
         console=True,
         disable_windowed_traceback=False,
         argv_emulation=False,
@@ -111,7 +115,7 @@ else:
         a.binaries,
         a.datas,
         strip=False,
-        upx=True,
+        upx=USE_UPX,
         upx_exclude=[],
         name="screen_guard",
     )

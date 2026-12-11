@@ -17,7 +17,7 @@ import time
 from typing import List, Optional, Sequence
 
 from . import winwin
-from .config import default_config_path, load_config
+from .config import app_dir, default_config_path, load_config
 from .decision import DecisionParams, Event, GuardStateMachine
 from .detector import create_detector, filter_boxes
 
@@ -205,6 +205,57 @@ class ScreenGuard:
         return 0
 
 
+def _log_file_path() -> str:
+    """日志文件路径：优先 exe 同目录，不可写时退回临时目录。"""
+    import tempfile
+
+    for base in (app_dir(), tempfile.gettempdir()):
+        try:
+            path = os.path.join(base, "screen_guard.log")
+            with open(path, "a", encoding="utf-8"):
+                pass
+            return path
+        except Exception:
+            continue
+    return ""
+
+
+def run_selftest() -> int:
+    """自检：逐个导入关键依赖并初始化检测器，全部通过才算成功。
+
+    这个命令不接摄像头、不切窗口，专门用来判断"程序能不能在这台机器上跑起来"。
+    """
+    ok = True
+
+    def _report(label: str, func) -> None:
+        nonlocal ok
+        try:
+            value = func()
+            print("  [OK]   %s: %s" % (label, value))
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            print("  [FAIL] %s: %s" % (label, exc))
+
+    print("screen_guard 自检")
+    _report("Python", lambda: sys.version.split()[0])
+    _report("平台", lambda: sys.platform)
+    _report("打包运行", lambda: getattr(sys, "frozen", False))
+    _report("程序目录", app_dir)
+    _report("配置文件", lambda: "%s（%s）" % (
+        default_config_path(),
+        "存在" if os.path.exists(default_config_path()) else "不存在",
+    ))
+    _report("numpy", lambda: __import__("numpy").__version__)
+    _report("OpenCV", lambda: __import__("cv2").__version__)
+    _report("Haar 分类器", lambda: __import__(
+        "screen_guard.detector", fromlist=["HaarFaceDetector"]
+    ).HaarFaceDetector().name)
+    _report("窗口操作模块", lambda: "IS_WINDOWS=%s" % winwin.IS_WINDOWS)
+
+    print("自检结果：%s" % ("全部通过" if ok else "存在失败项"))
+    return 0 if ok else 1
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="screen_guard",
@@ -214,6 +265,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview", action="store_true", help="显示摄像头预览窗口，便于调参")
     parser.add_argument("--simulate", action="store_true", help="模拟模式：不接摄像头、不切窗口")
     parser.add_argument("--list-windows", action="store_true", help="列出可见窗口标题，确认 IDEA 关键字")
+    parser.add_argument("--selftest", action="store_true", help="自检：检查依赖与检测器能否正常加载")
     return parser
 
 
@@ -226,14 +278,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     level_name = str(config["runtime"].get("log_level", "INFO")).upper()
     handlers = [logging.StreamHandler()]
-    try:
-        handlers.append(
-            logging.FileHandler(
-                os.path.join(app_dir(), "screen_guard.log"), encoding="utf-8"
-            )
-        )
-    except Exception:
-        pass
+    log_path = _log_file_path()
+    if log_path:
+        try:
+            handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+        except Exception:
+            pass
     logging.basicConfig(
         level=getattr(logging, level_name, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -256,6 +306,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.preview:
         config["runtime"]["show_preview"] = True
+
+    if args.selftest:
+        return run_selftest()
 
     if args.list_windows:
         windows = winwin.list_visible_windows()
