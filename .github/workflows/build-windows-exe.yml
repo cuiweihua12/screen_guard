@@ -65,11 +65,19 @@ jobs:
           & $exe1 --simulate
           $c2 = $LASTEXITCODE
 
+          Write-Host "========== 单文件版：切换诊断（CI 无 IDEA，返回非0正常，只验证不崩） =========="
+          & $exe1 --diag
+          Write-Host "diag 退出码（CI 机器无 IDEA，预期为 1）：$LASTEXITCODE"
+
+          Write-Host "========== 单文件版：枚举窗口（验证进程快照/ctypes 调用链不崩） =========="
+          & $exe1 --list-windows | Select-Object -First 15
+          $c4 = $LASTEXITCODE
+
           Write-Host "========== 文件夹版：自检 =========="
           & $exe2 --selftest
           $c3 = $LASTEXITCODE
 
-          Write-Host "退出码： selftest=$c1  simulate=$c2  onedir_selftest=$c3"
+          Write-Host "退出码： selftest=$c1  simulate=$c2  onedir_selftest=$c3  list=$c4"
 
           Write-Host "---------- 运行日志（如产生） ----------"
           foreach ($f in @(
