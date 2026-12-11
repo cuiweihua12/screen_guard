@@ -259,7 +259,14 @@ screen_guard/
 │   └── workflows/
 │       └── build-windows-exe.yml   GitHub 云端自动打包 exe
 ├── test_decision.py        判定逻辑自测
-└── README.md
+├── README.md
+└── LICENSE                 MIT 开源许可
 ```
 
 > 本工具只在本机跑，摄像头画面不保存、不上传。
+
+## 开源许可
+
+本项目采用 [MIT License](LICENSE) 许可协议发布，可自由使用、修改、分发，包括商业用途，只需保留原始版权声明。
+
+Copyright (c) 2026 cuiweihua12
