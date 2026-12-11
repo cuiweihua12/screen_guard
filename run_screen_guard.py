@@ -29,7 +29,22 @@ def _write_crash_log(text: str) -> None:
         pass
 
 
+def _make_output_safe() -> None:
+    """让 stdout/stderr 遇到无法编码的字符时替换而不是抛异常。
+
+    打包成 exe 后，控制台编码由系统区域设置决定：中文 Windows 一般是 GBK，
+    英文或其它区域可能是 cp1252。程序里有中文提示，编码一旦不匹配，
+    print 会直接抛 UnicodeEncodeError 把程序打断。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def _run() -> int:
+    _make_output_safe()
     _write_crash_log("===== 启动 %s（pid=%d） =====" % (
         time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
 

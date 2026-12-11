@@ -300,7 +300,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _make_output_safe() -> None:
+    """控制台编码可能与中文提示不匹配（例如英文区域的 Windows 是 cp1252），
+    让 stdout/stderr 遇到无法编码的字符时替换而不是抛异常中断程序。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _make_output_safe()
     args = build_arg_parser().parse_args(argv)
 
     cfg_path = args.config or default_config_path()
