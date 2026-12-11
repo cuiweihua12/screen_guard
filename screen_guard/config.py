@@ -57,6 +57,49 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+# 从 Windows 地址栏 / 文件属性 / 网页复制路径时，经常混进来的隐形字符：
+# U+202A..U+202E 双向排版控制（LRE/RLE/PDF/LRO/RLO）、U+2066..U+2069 双向隔离、
+# U+200B..U+200F 零宽字符与方向标记、U+FEFF BOM、U+00AD 软连字符等。
+# 这些字符肉眼不可见，却会让 "C:\\soft\\..." 变成系统里不存在的路径。
+_INVISIBLE_RANGES = (
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+    (0x200B, 0x200F),
+    (0x2060, 0x2064),
+)
+_INVISIBLE_EXACT = {0xFEFF, 0x00AD, 0x180E}
+
+
+def _clean_text(value: str) -> str:
+    """去掉字符串里的隐形排版/控制字符，并把不间断空格还原成普通空格。"""
+    chars = []
+    for ch in value:
+        code = ord(ch)
+        if code in _INVISIBLE_EXACT:
+            continue
+        if any(lo <= code <= hi for lo, hi in _INVISIBLE_RANGES):
+            continue
+        if code == 0x00A0:
+            chars.append(" ")
+            continue
+        # 其它 ASCII 控制字符（保留制表符与换行）
+        if code < 0x20 and code not in (9, 10, 13):
+            continue
+        chars.append(ch)
+    return "".join(chars).strip()
+
+
+def _clean_strings(obj: Any) -> Any:
+    """递归清理配置里所有字符串（路径、关键字等）。"""
+    if isinstance(obj, dict):
+        return {key: _clean_strings(val) for key, val in obj.items()}
+    if isinstance(obj, list):
+        return [_clean_strings(val) for val in obj]
+    if isinstance(obj, str):
+        return _clean_text(obj)
+    return obj
+
+
 def _deep_update(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
@@ -89,7 +132,7 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     if path is None:
         path = default_config_path()
     if path and os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             user_config = json.load(handle)
         _deep_update(config, user_config)
     elif path and getattr(sys, "frozen", False):
@@ -98,7 +141,8 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
             save_default_config(path)
         except Exception:
             pass
-    return config
+    # 清掉复制路径时混入的隐形字符（U+202A 等），避免配置"看着对、实际找不到文件"
+    return _clean_strings(config)
 
 
 def save_default_config(path: str) -> None:

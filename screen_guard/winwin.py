@@ -155,6 +155,7 @@ def force_foreground(hwnd: int) -> bool:
 
 
 def launch_program(exe_path: str) -> bool:
+    exe_path = (exe_path or "").strip()
     if not exe_path or not os.path.exists(exe_path):
         return False
     try:
@@ -165,6 +166,160 @@ def launch_program(exe_path: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _registry_idea_candidates() -> List[str]:
+    """从注册表 App Paths / 卸载信息里找 idea64.exe 的真实路径。"""
+    candidates: List[str] = []
+    if not IS_WINDOWS:
+        return candidates
+    try:
+        import winreg
+    except Exception:
+        return candidates
+
+    # 1）App Paths：不少安装器会注册 idea64.exe
+    app_paths_subkeys = ["idea64.exe", "idea.exe"]
+    for hive, access in (
+        (winreg.HKEY_CURRENT_USER, winreg.KEY_READ),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY),
+    ):
+        for sub in app_paths_subkeys:
+            key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\" + sub
+            try:
+                with winreg.OpenKey(hive, key_path, 0, access) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+                    if value:
+                        candidates.append(str(value).strip('"'))
+            except OSError:
+                pass
+
+    # 2）卸载信息里 IntelliJ IDEA 的 InstallLocation
+    uninstall_roots = [
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    for hive, root in uninstall_roots:
+        try:
+            with winreg.OpenKey(hive, root) as parent:
+                count = winreg.QueryInfoKey(parent)[0]
+                for index in range(count):
+                    try:
+                        sub_name = winreg.EnumKey(parent, index)
+                    except OSError:
+                        continue
+                    if "intellij" not in sub_name.lower():
+                        continue
+                    try:
+                        with winreg.OpenKey(parent, sub_name) as key:
+                            install_loc = ""
+                            try:
+                                install_loc, _ = winreg.QueryValueEx(key, "InstallLocation")
+                            except OSError:
+                                pass
+                            icon = ""
+                            try:
+                                icon, _ = winreg.QueryValueEx(key, "DisplayIcon")
+                            except OSError:
+                                pass
+                        for raw in (install_loc, icon):
+                            raw = str(raw).strip().strip('"').split(",")[0]
+                            if raw.lower().endswith("idea64.exe") or raw.lower().endswith("idea.exe"):
+                                candidates.append(raw)
+                            elif raw and os.path.isdir(raw):
+                                candidates.append(os.path.join(raw, "bin", "idea64.exe"))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return candidates
+
+
+def find_idea_exe(configured_path: str = "") -> Optional[str]:
+    """找到本机可用的 idea64.exe。
+
+    顺序：配置里写的路径（已自动清洗隐形字符）→ 注册表 → JetBrains Toolbox
+    → 常见安装目录 → 各盘符浅搜。找不到返回 None。
+    非 Windows 平台只校验配置路径本身。
+    """
+    configured_path = (configured_path or "").strip()
+    if configured_path and os.path.exists(configured_path):
+        return configured_path
+
+    if not IS_WINDOWS:
+        return None
+
+    import glob
+
+    # 允许配置只写到 IDEA 根目录或 bin 目录
+    if configured_path:
+        guesses = [
+            configured_path,
+            os.path.join(configured_path, "bin", "idea64.exe"),
+            os.path.join(configured_path, "idea64.exe"),
+        ]
+        for guess in guesses:
+            if os.path.isfile(guess):
+                return guess
+
+    env = os.environ
+    program_files = env.get("ProgramFiles", r"C:\Program Files")
+    program_files_x86 = env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local_app = env.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local"))
+    home = os.path.expanduser("~")
+
+    # 这些 glob 都是浅模式，不会全盘递归，避免卡顿
+    patterns = []
+
+    # 注册表结果
+    for candidate in _registry_idea_candidates():
+        if candidate and os.path.isfile(candidate):
+            return candidate
+
+    # JetBrains Toolbox（用户级安装，注册表未必有）
+    patterns.append(os.path.join(local_app, "JetBrains", "Toolbox", "apps",
+                                 "IDEA-U", "ch-0", "*", "bin", "idea64.exe"))
+    patterns.append(os.path.join(local_app, "JetBrains", "Toolbox", "apps",
+                                 "IDEA-C", "ch-0", "*", "bin", "idea64.exe"))
+    patterns.append(os.path.join(local_app, "Programs", "IntelliJ IDEA*",
+                                 "bin", "idea64.exe"))
+    # 常规安装目录：版本号目录
+    for base in (program_files, program_files_x86, r"C:\soft", r"C:\Program Files",
+                 r"C:\Program Files (x86)", home, r"D:\\", r"D:\Program Files",
+                 r"D:\soft", r"D:\JetBrains", r"C:\JetBrains"):
+        patterns.append(os.path.join(base, "IntelliJ IDEA*", "bin", "idea64.exe"))
+        patterns.append(os.path.join(base, "JetBrains", "IntelliJ IDEA*", "bin", "idea64.exe"))
+
+    for pattern in patterns:
+        try:
+            matches = glob.glob(pattern)
+        except Exception:
+            continue
+        if matches:
+            # 多个版本时选修改时间最新的
+            matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            return matches[0]
+
+    # 最后兜底：各盘符顶层两级目录浅搜（限制深度，最多看几十个目录）
+    try:
+        import string
+        drives = ["%s:\\" % d for d in string.ascii_uppercase
+                  if os.path.exists("%s:\\" % d)]
+        for drive in drives[:6]:
+            shallow = os.path.join(drive, "*", "IntelliJ IDEA*", "bin", "idea64.exe")
+            try:
+                matches = glob.glob(shallow)
+            except Exception:
+                matches = []
+            if matches:
+                matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                return matches[0]
+    except Exception:
+        pass
+
+    return None
 
 
 def wait_for_window(keywords: Sequence[str], timeout_sec: float, interval: float = 0.5) -> int:

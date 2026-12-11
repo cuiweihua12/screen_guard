@@ -21,7 +21,7 @@
     }
   },
   "decision": {
-    "min_faces": 1,
+    "min_faces": 2,
     "trigger_frames": 2,
     "clear_frames": 3,
     "cooldown_sec": 6.0

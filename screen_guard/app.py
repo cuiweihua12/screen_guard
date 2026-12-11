@@ -115,24 +115,34 @@ class ScreenGuard:
         if not self._action_lock.acquire(blocking=False):
             return
         try:
-            self._prev_hwnd = winwin.get_foreground_window()
-            if self.action_cfg.get("minimize_original") and self._prev_hwnd:
-                winwin.minimize_window(self._prev_hwnd)
-
             keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
             hwnd = winwin.find_window_by_keywords(keywords)
 
             if not hwnd:
-                exe = self.action_cfg.get("idea_exe", "")
-                if winwin.launch_program(exe):
+                configured = self.action_cfg.get("idea_exe", "")
+                exe = winwin.find_idea_exe(configured)
+                if exe:
+                    if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(
+                            os.path.abspath(configured)):
+                        LOG.info("配置路径不可用，已自动找到 IDEA：%s", exe)
                     LOG.info("正在启动 IntelliJ IDEA…")
-                    hwnd = winwin.wait_for_window(
-                        keywords, float(self.action_cfg.get("launch_timeout_sec", 25))
-                    )
+                    if winwin.launch_program(exe):
+                        hwnd = winwin.wait_for_window(
+                            keywords, float(self.action_cfg.get("launch_timeout_sec", 25))
+                        )
                 else:
-                    LOG.warning("启动失败：找不到可执行文件 %s", exe)
+                    LOG.warning(
+                        "没找到 idea64.exe（配置的路径也不存在：%s）。"
+                        "请在本机打开一次 IDEA（窗口在就能直接切换），"
+                        "或用 --find-idea 排查路径",
+                        configured or "（空）",
+                    )
 
             if hwnd:
+                # 只有确定能切到 IDEA 时，才最小化当前窗口，避免启动失败还把原窗口藏掉
+                self._prev_hwnd = winwin.get_foreground_window()
+                if self.action_cfg.get("minimize_original") and self._prev_hwnd:
+                    winwin.minimize_window(self._prev_hwnd)
                 winwin.force_foreground(hwnd)
                 LOG.info("已切到 IntelliJ IDEA：%s", winwin.get_window_title(hwnd))
             else:
@@ -286,6 +296,10 @@ def run_selftest() -> int:
         "screen_guard.detector", fromlist=["HaarFaceDetector"]
     ).HaarFaceDetector().name)
     _report("窗口操作模块", lambda: "IS_WINDOWS=%s" % winwin.IS_WINDOWS)
+    _report("IDEA 路径", lambda: (
+        lambda p: p if p else "未找到（IDEA 已打开时仍可按窗口标题切换）")(
+        winwin.find_idea_exe(load_config(default_config_path())["action"].get("idea_exe", ""))
+    ))
 
     _safe_print("自检结果：%s" % ("全部通过" if ok else "存在失败项"))
     return 0 if ok else 1
@@ -300,6 +314,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview", action="store_true", help="显示摄像头预览窗口，便于调参")
     parser.add_argument("--simulate", action="store_true", help="模拟模式：不接摄像头、不切窗口")
     parser.add_argument("--list-windows", action="store_true", help="列出可见窗口标题，确认 IDEA 关键字")
+    parser.add_argument("--find-idea", action="store_true", help="查找本机 idea64.exe 的真实路径")
     parser.add_argument("--selftest", action="store_true", help="自检：检查依赖与检测器能否正常加载")
     return parser
 
@@ -397,6 +412,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "请把里面的 idea_exe 和 idea_title_keywords 改成你自己机器的值",
             cfg_path,
         )
+    else:
+        configured_idea = str(config["action"].get("idea_exe", ""))
+        resolved_idea = winwin.find_idea_exe(configured_idea)
+        if resolved_idea:
+            LOG.info("IDEA 路径：%s", resolved_idea)
+        else:
+            LOG.warning("暂未找到 idea64.exe；触发时若 IDEA 已开着也能直接切窗口，"
+                        "否则请用 --find-idea 排查")
 
     if args.preview:
         config["runtime"]["show_preview"] = True
@@ -411,6 +434,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not windows:
             _safe_print("（未找到窗口，或当前不在 Windows 环境）")
         return 0
+
+    if args.find_idea:
+        configured = str(config["action"].get("idea_exe", ""))
+        _safe_print("配置里的路径：%s" % (configured or "（空）"))
+        _safe_print("配置路径是否存在：%s" % (
+            "是" if configured and os.path.exists(configured) else "否"))
+        found = winwin.find_idea_exe(configured)
+        if found:
+            _safe_print("找到 IDEA：%s" % found)
+        else:
+            _safe_print("没找到 idea64.exe。请确认已安装 IntelliJ IDEA；"
+                        "若装在其它盘的自定义目录，把完整路径填进 config.json。")
+        return 0 if found else 1
 
     guard = ScreenGuard(config)
     if args.simulate:
