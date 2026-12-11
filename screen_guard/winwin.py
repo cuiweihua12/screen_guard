@@ -50,12 +50,109 @@ class WindowInfo:
     exe: str = ""
     iconic: bool = False          # 是否最小化
     foreground: bool = False      # 是否当前前台窗口
+    cls: str = ""                 # 窗口类名（如 SunAwtFrame / uem_WindowWaterMark_Wnd）
+    ex_style: int = 0             # 扩展样式（判断分层/透明/不可激活窗口）
 
 
 @dataclass
 class ActivateResult:
     ok: bool
     reason: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 透明覆盖层 / 屏幕水印窗口的识别
+# ---------------------------------------------------------------------------
+# 企业终端管控软件（深信服 UEM / aTrust 等）会在受管进程里注入一个全屏透明的
+# "屏幕水印"覆盖窗口，而且它常常**寄宿在目标进程内**（例如 idea64.exe）。于是
+# "按进程名找 IDEA 窗口"就会把它当成 IDEA 主窗口切到前台——屏幕却毫无变化，
+# 用户看到的现象就是"切了，但什么都没切过去"。
+# 下面这些特征用来识别这类窗口，并在打分时重罚、在激活后复核时拒绝。
+
+OVERLAY_CLASS_MARKERS = (
+    "watermark", "water_mark", "wndshadow", "screenmark", "screen_mark",
+    "uem", "sangfor", "transparentwnd",
+)
+OVERLAY_TITLE_MARKERS = ("watermark", "water_mark", "uem_", "sangfor")
+
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
+
+# IDEA 真正的顶层框架窗口类名（Java AWT/Swing），不是注入的辅助窗口
+MAIN_FRAME_CLASS_MARKERS = ("sunawtframe", "sunawtdialog", "jetbrains", "idea")
+
+
+def window_class_name(hwnd: int) -> str:
+    """窗口类名；取不到返回空串。"""
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        return win32gui.GetClassName(hwnd) or ""
+    except Exception:
+        return ""
+
+
+def window_ex_style(hwnd: int) -> int:
+    """窗口扩展样式（GWL_EXSTYLE）；取不到返回 0。"""
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    try:
+        return int(_user32.GetWindowLongW(int(hwnd), GWL_EXSTYLE)) & 0xFFFFFFFF
+    except Exception:
+        return 0
+
+
+def is_main_frame_class(cls: str) -> bool:
+    """类名是否像 IDEA 的真实顶层窗口（而不是注入的辅助窗口）。"""
+    lowered = (cls or "").lower()
+    return any(marker in lowered for marker in MAIN_FRAME_CLASS_MARKERS)
+
+
+def is_overlay_window(win: "WindowInfo", extra_keywords: Sequence[str] = ()) -> bool:
+    """判断窗口是否是透明覆盖层 / 屏幕水印 / 不可激活的辅助窗口。
+
+    命中任一即为 True：
+      1) 类名或标题含"水印/管控软件"特征词（水印窗口的标题常常就是类名）；
+      2) 置了 WS_EX_NOACTIVATE：程序化激活它的请求会被系统直接忽略；
+      3) 同时置了 WS_EX_LAYERED + WS_EX_TRANSPARENT：鼠标可穿透的透明层；
+      4) 置了 WS_EX_TOOLWINDOW：不在任务栏的浮动工具窗，不是主界面；
+      5) 命中 config.json 里 action.exclude_title_keywords 自定义的词。
+    """
+    cls = (getattr(win, "cls", "") or "").lower()
+    title = (getattr(win, "title", "") or "").lower()
+    if any(marker in cls for marker in OVERLAY_CLASS_MARKERS):
+        return True
+    if any(marker in title for marker in OVERLAY_TITLE_MARKERS):
+        return True
+    for keyword in extra_keywords or ():
+        keyword = str(keyword or "").strip().lower()
+        if keyword and (keyword in cls or keyword in title):
+            return True
+    ex_style = int(getattr(win, "ex_style", 0) or 0)
+    if ex_style & WS_EX_NOACTIVATE:
+        return True
+    if (ex_style & WS_EX_LAYERED) and (ex_style & WS_EX_TRANSPARENT):
+        return True
+    if ex_style & WS_EX_TOOLWINDOW:
+        return True
+    return False
+
+
+def is_overlay_hwnd(hwnd: int) -> bool:
+    """按句柄判断是否是透明覆盖层窗口。"""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    probe = WindowInfo(
+        hwnd=int(hwnd),
+        title=get_window_title(int(hwnd)),
+        pid=_window_pid(int(hwnd)),
+        cls=window_class_name(int(hwnd)),
+        ex_style=window_ex_style(int(hwnd)),
+    )
+    return is_overlay_window(probe)
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +318,8 @@ def enumerate_windows(include_hidden: bool = False) -> List[WindowInfo]:
                     exe=procs.get(pid, ""),
                     iconic=bool(win32gui.IsIconic(hwnd)),
                     foreground=(int(hwnd) == foreground),
+                    cls=window_class_name(hwnd),
+                    ex_style=window_ex_style(hwnd),
                 )
             )
         except Exception:
@@ -236,18 +335,28 @@ def enumerate_windows(include_hidden: bool = False) -> List[WindowInfo]:
 def _match_idea_window(
     windows: Sequence[WindowInfo],
     keywords: Sequence[str],
+    exclude_keywords: Sequence[str] = (),
 ) -> Optional[WindowInfo]:
     """从窗口列表里挑出最该切到前台的 IDEA 窗口。
 
     两条命中通道，任一即可：
       A. 窗口所属进程名是 idea64.exe / idea.exe（最可靠，标题怎么变都能命中）；
       B. 窗口标题包含配置的关键字（兜底其它发行版/改名场景）。
-    优先级：非最小化 > 最小化；进程命中 > 仅标题命中；当前前台窗口降权
-    （它本来就在前台，没必要再"切"一次）。
+
+    打分（越高越优先）：
+      +100 进程命中；+20 标题命中；+40 非最小化；
+      +60 类名像真实主窗口（SunAwtFrame 等）；+5 有标题；
+      -1000 已经是前台窗口（本来就在前台，没必要再"切"一次）；
+      -500  透明覆盖层 / 屏幕水印。
+
+    最后那条重罚是关键：企业管控软件的屏幕水印窗口常常**寄宿在 idea64.exe
+    进程里**，光看进程名它会命中；若不给它重罚，它会凭"进程命中(+100) +
+    非最小化(+40) = 140"压过"最小化中的真实窗口(100+20+0=120)"，
+    于是切到一个透明层上，屏幕上什么变化都没有——这就是"切了却没切过去"的根因。
     """
     kws = [k.lower() for k in keywords if k] or ["intellij idea"]
     best: Optional[WindowInfo] = None
-    best_score = -1
+    best_score = -(10 ** 9)
 
     for win in windows:
         is_idea_proc = win.exe.lower() in IDEA_PROCESS_NAMES
@@ -261,26 +370,40 @@ def _match_idea_window(
             score += 20
         if not win.iconic:
             score += 40
+        if is_main_frame_class(win.cls):
+            score += 60
+        if win.title:
+            score += 5
         if win.foreground:
             score -= 1000
+        if is_overlay_window(win, exclude_keywords):
+            score -= 500
         if score > best_score:
             best_score = score
             best = win
     return best
 
 
-def find_idea_window(keywords: Sequence[str]) -> Optional[WindowInfo]:
+def find_idea_window(
+    keywords: Sequence[str],
+    exclude_keywords: Sequence[str] = (),
+) -> Optional[WindowInfo]:
     """在可见窗口（含最小化）中找 IDEA 主窗口。"""
     if not IS_WINDOWS:
         return None
-    return _match_idea_window(enumerate_windows(include_hidden=False), keywords)
+    return _match_idea_window(
+        enumerate_windows(include_hidden=False), keywords, exclude_keywords)
 
 
-def find_idea_window_anywhere(keywords: Sequence[str]) -> Optional[WindowInfo]:
+def find_idea_window_anywhere(
+    keywords: Sequence[str],
+    exclude_keywords: Sequence[str] = (),
+) -> Optional[WindowInfo]:
     """连隐藏窗口/其它虚拟桌面一起找，仅用于诊断与最后一搏。"""
     if not IS_WINDOWS:
         return None
-    return _match_idea_window(enumerate_windows(include_hidden=True), keywords)
+    return _match_idea_window(
+        enumerate_windows(include_hidden=True), keywords, exclude_keywords)
 
 
 def find_window_by_keywords(keywords: Sequence[str]) -> int:
@@ -421,6 +544,31 @@ def force_foreground(hwnd: int) -> ActivateResult:
         )
     except Exception as exc:
         return ActivateResult(False, "激活窗口时异常：%s" % exc)
+
+
+def check_foreground(hwnd: int) -> Tuple[bool, str]:
+    """复核"目标窗口是否真的到了前台，且是个可用窗口"。
+
+    返回 (是否通过, 未通过的原因)。除了比对前台句柄，还要拒绝透明覆盖层：
+    企业屏幕水印窗口被激活时，前台句柄确实变成了它，可屏幕上看不到任何变化，
+    于是出现"日志说切成功了、用户却觉得没切"的错位，所以这里必须再确认一次。
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False, "非 Windows 环境，无法复核前台窗口"
+    if get_foreground_window() != int(hwnd):
+        return False, "前台窗口不是目标窗口（可能被系统或其它程序抢走了焦点）"
+    probe = WindowInfo(
+        hwnd=int(hwnd),
+        title=get_window_title(int(hwnd)),
+        pid=_window_pid(int(hwnd)),
+        cls=window_class_name(int(hwnd)),
+        ex_style=window_ex_style(int(hwnd)),
+        foreground=True,
+    )
+    if is_overlay_window(probe):
+        return False, "目标窗口是透明覆盖层/屏幕水印（类名 %s），切它屏幕上不会有任何变化" % (
+            probe.cls or "?")
+    return True, ""
 
 
 def launch_program(exe_path: str) -> bool:
@@ -594,16 +742,17 @@ def find_idea_exe(configured_path: str = "") -> Optional[str]:
 def wait_for_idea_window(
     keywords: Sequence[str],
     timeout_sec: float,
+    exclude_keywords: Sequence[str] = (),
     interval: float = 0.5,
 ) -> Optional[WindowInfo]:
     """轮询等待 IDEA 窗口出现（冷启动时用）。"""
     deadline = time.time() + max(0.0, timeout_sec)
     while time.time() < deadline:
-        win = find_idea_window(keywords)
+        win = find_idea_window(keywords, exclude_keywords)
         if win is not None:
             return win
         time.sleep(interval)
-    return find_idea_window(keywords)
+    return find_idea_window(keywords, exclude_keywords)
 
 
 def list_visible_windows() -> List[Tuple[int, str]]:

@@ -38,18 +38,26 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
     },
     "decision": {
-        "min_faces": 1,
-        "trigger_frames": 3,
-        "clear_frames": 8,
+        "min_faces": 2,
+        # 按秒判定优先：命中持续 trigger_sec 秒才触发；人脸消失持续 clear_sec 秒才解除。
+        # clear_sec 放宽到 2~3 秒，可挡住喝水、遮眼、转头这类"瞬时丢脸"造成的误解除。
+        # 这两项 > 0 时，下面的 trigger_frames / clear_frames 被忽略（保留以兼容旧配置）。
+        "trigger_sec": 0.6,
+        "clear_sec": 2.5,
+        "trigger_frames": 2,
+        "clear_frames": 3,
         "cooldown_sec": 6.0,
     },
     "action": {
         "idea_title_keywords": ["IntelliJ IDEA"],
+        # 标题或窗口类名里出现这些词就排除，避免把企业管控软件的"屏幕水印"透明覆盖
+        # 窗口当成 IDEA 主窗口（它常常寄宿在 idea64.exe 进程里，按进程名找就会命中）。
+        "exclude_title_keywords": ["watermark", "uem_", "sangfor", "screen_mark"],
         # 留空 = 自动搜索 idea64.exe；自动搜不到时再填完整路径。
         # 注意：IDEA 已经开着时，程序按"进程名 + 窗口标题"直接激活，根本不会用到这个路径。
         "idea_exe": "",
         "minimize_original": True,
-        "restore_on_clear": True,
+        "restore_on_clear": False,
         "launch_timeout_sec": 25,
     },
     "runtime": {

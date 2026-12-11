@@ -8,7 +8,8 @@
 1. 摄像头按设定频率抓帧（本配置已设为 **3 fps** 常驻低占用档）；
 2. 每帧做一次人脸检测，结果按**关注区域**和**最小人脸宽度**过滤，滤掉远处路过的人和背景照片；
 3. **连续**若干帧都命中才认定"有人在看"（防抖），触发切换；
-4. **连续**若干帧都没人脸才解除告警，并可恢复原来的窗口。
+4. 人脸消失**持续够久**（默认 2.5 秒）才解除告警，挡住喝水、遮眼、转头这类瞬时丢脸；
+   解除后默认**不自动切回**原窗口（`action.restore_on_clear` 为 false）。
 
 笔记本自带的前置摄像头朝向使用者本人，通常拍不到自己，所以"画面里出现人脸"基本就等于
 身后有人。如果你用的是外接摄像头（朝向你），把 `decision.min_faces` 调到 2 更稳。
@@ -127,8 +128,8 @@ python -m screen_guard --list-windows
 | --- | --- | --- |
 | `decision.min_faces` | 2 | **本人在镜头前时**保持 2（出现第二张脸才切）；用外接显示器、拍不到自己时改成 1 |
 | `detector.min_face_width_ratio` | 0.08 | **误切**（身后远处有人就触发）→ 调到 0.12~0.15；**漏切**（人凑近了没反应）→ 调到 0.05 |
-| `decision.trigger_frames` | 2 | 一晃而过就误切 → 调到 3~4（更迟钝、更稳）；觉得反应慢 → 保持 2 |
-| `decision.clear_frames` | 3 | 人走开后迟迟不恢复 → 调到 2；恢复太急、画面抖一下就切回 → 调到 4~5 |
+| `decision.trigger_sec` | 0.6 | 一晃而过就误切 → 调到 0.8~1.0（更迟钝、更稳）；觉得反应慢 → 调到 0.3 |
+| `decision.clear_sec` | 2.5 | **喝水、遮一只眼就被判"人走了"** → 调到 **3.0**；人走开迟迟不恢复 → 调到 1.5 |
 | `decision.cooldown_sec` | 6 | 模式来回横跳 → 调到 10~15；想立刻再触发 → 调到 2~3 |
 | `detector.region` | 全屏 | 只盯座位正前方可收窄，如只看画面中间 60%：`[0.2, 0.1, 0.8, 0.9]`（顺序 左、上、右、下，0~1） |
 
@@ -142,7 +143,8 @@ python -m screen_guard --list-windows
 | `action.idea_exe` | 空（自动搜索） | 只有 IDEA **没开**、需要程序帮你启动时才用；留空即可自动找。IDEA 已开着时切窗口根本不读它 |
 | `action.idea_title_keywords` | `["IntelliJ IDEA"]` | 按标题找窗口的关键字，一般不用改；程序现在**优先按进程名 idea64.exe 找**，标题怎么变都能命中 |
 | `action.minimize_original` | true | 切到 IDEA 时是否顺手把原来的窗口最小化；只想把 IDEA 顶上来、原窗口留着就改成 false |
-| `action.restore_on_clear` | true | 人走开后是否自动切回原来的窗口；不想要"自动切回"就改成 false |
+| `action.restore_on_clear` | **false** | 人走开后是否自动切回原来的窗口。**默认不切回**（避免人刚走就弹回浏览器）；想自动切回改成 true |
+| `action.exclude_title_keywords` | `["watermark","uem_","sangfor","screen_mark"]` | 标题或类名含这些词就排除，防止把企业管控软件的"屏幕水印"透明覆盖窗口当成 IDEA。水印软件换了、名字对不上时，把 `--list-windows` 里看到的类名加进来 |
 | `action.launch_timeout_sec` | 25 | 冷启动 IDEA 时等窗口出现的最长秒数；机器特别慢、IDEA 启动超过 25 秒才需要调大 |
 
 ### 当前预设：常驻低占用档
@@ -154,24 +156,27 @@ python -m screen_guard --list-windows
 | `camera.width` / `camera.height` | 320 × 240 | 分辨率减半，单帧计算量约降到 1/4 |
 | `camera.fps` | 3 | 每秒采样 3 帧，占用与发热显著下降 |
 | `detector.haar.min_size` | 20 | 像素参数，随分辨率同比下调，避免降分辨率后漏检 |
-| `decision.trigger_frames` | 2 | 补偿降帧率，3 fps 下两帧相隔约 0.33 秒 |
-| `decision.clear_frames` | 3 | 连续 3 帧无脸，约 0.67 秒后解除 |
+| `decision.trigger_sec` | 0.6 | 命中持续 0.6 秒才切换；按秒配置，改帧率不用同步改参数 |
+| `decision.clear_sec` | 2.5 | 人脸消失持续 2.5 秒才解除，挡住喝水/遮眼/转头这类瞬时丢脸 |
 
 程序常驻占用摄像头（一直开着，机身指示灯常亮），不采用"抓一帧就释放"的方式。语音通话只走
 麦克风、不申请摄像头，两者互不冲突；只有扫码登录这类会短暂调用摄像头的操作期间取不到画面，
 属正常现象，扫完自动恢复。
 
-### 帧率与判定帧数的关系（重要）
+### 按秒还是按帧？（重要）
 
-`trigger_frames` / `clear_frames` 的单位是**帧**，不是秒。改了 `camera.fps` 必须同步调整这两个值，
-否则响应速度会跟着变。相邻两帧的间隔就是 `1 ÷ fps` 秒，所以触发延迟 ≈ `(trigger_frames − 1) ÷ fps` 秒，
-解除延迟 ≈ `(clear_frames − 1) ÷ fps` 秒。
+判定优先看 `trigger_sec` / `clear_sec`，**这两个的单位是秒**：
 
-| camera.fps | trigger_frames | clear_frames | 触发延迟 | 解除延迟 |
+- 值 **> 0** 时按秒判定，`trigger_frames` / `clear_frames` 被**忽略**——改了 `camera.fps`
+  不用再同步改参数，这就是当前配置的用法。
+- 把某个 sec 值改成 **0**，就退回按帧判定（`trigger_frames` / `clear_frames`，兼容旧配置）。
+  此时相邻两帧间隔是 `1 ÷ fps` 秒，改帧率必须同步改帧数，否则响应速度会跟着变。
+
+| camera.fps | trigger_sec | clear_sec | 触发延迟 | 解除延迟 |
 | --- | --- | --- | --- | --- |
-| 3（当前） | 2 | 3 | ≈0.33 秒 | ≈0.67 秒 |
-| 4 | 2 | 4 | ≈0.25 秒 | ≈0.75 秒 |
-| 8 | 3 | 8 | ≈0.25 秒 | ≈0.88 秒 |
+| 3（当前） | 0.6 | 2.5 | ≈0.67 秒（第 3 帧） | ≈2.5 秒 |
+| 5 | 0.6 | 2.5 | ≈0.6 秒 | ≈2.5 秒 |
+| 3 | 0 | 0 | 由 trigger_frames 决定 | 由 clear_frames 决定 |
 
 ## 调试命令
 
@@ -179,7 +184,7 @@ python -m screen_guard --list-windows
 screen_guard.exe --diag            一键诊断"为什么切不到 IDEA"（进程/窗口/权限），最常用
 screen_guard.exe --preview         预览摄像头画面与人脸框，方便看阈值合不合适
 screen_guard.exe --simulate        不接摄像头、不切窗口，只打印判定过程
-screen_guard.exe --list-windows    列出全部窗口：句柄、进程名、是否最小化/前台、标题
+screen_guard.exe --list-windows    列出全部窗口：句柄、进程名、类名、是否最小化/前台、标题；被排除的覆盖层会标注
 screen_guard.exe --find-idea       打印自动搜索到的 idea64.exe 路径
 screen_guard.exe --selftest        检查依赖、摄像头检测模型、窗口模块能否加载
 ```
@@ -192,7 +197,9 @@ screen_guard.exe --selftest        检查依赖、摄像头检测模型、窗口
   跑 `--diag` 会直接标出，然后**右键 screen_guard.exe → 以管理员身份运行**即可。
 - **日志反复"正在启动 IntelliJ IDEA"又找不到窗口**：新版已修复——IDEA 在运行时只激活、不再重复启动；
   仍出现就跑 `--diag`，看是权限问题还是窗口在别的虚拟桌面。
-- **检测到了但没切过去**：先 `screen_guard.exe --diag`，再用 `--list-windows` 确认 IDEA 的进程名和标题。
+- **检测到了但没切过去、IDEA 只在任务栏闪**：先 `screen_guard.exe --diag`，再用 `--list-windows`
+  确认 IDEA 的进程名、类名和标题。若机器装了企业管控软件，注意诊断里的**覆盖层**提示——
+  屏幕水印是寄宿在 `idea64.exe` 进程里的透明窗口，新版已自动排除，不会再切到它上面。
 - **误触发**（身后没人也切）：调大 `min_face_width_ratio`、增大 `trigger_frames`、缩小 `region`。
 - **该切没切**（人来了没反应）：调小 `haar.min_size`，或把 `decision.min_faces` 改成 1，建议先 `--preview` 观察。
 - **摄像头打不开**：确认没被其它程序（视频会议、相机应用）占用；语音会议不占摄像头，不受影响。

@@ -22,15 +22,18 @@
   },
   "decision": {
     "min_faces": 2,
+    "trigger_sec": 0.6,
+    "clear_sec": 2.5,
     "trigger_frames": 2,
     "clear_frames": 3,
     "cooldown_sec": 6.0
   },
   "action": {
     "idea_title_keywords": ["IntelliJ IDEA"],
+    "exclude_title_keywords": ["watermark", "uem_", "sangfor", "screen_mark"],
     "idea_exe": "",
     "minimize_original": true,
-    "restore_on_clear": true,
+    "restore_on_clear": false,
     "launch_timeout_sec": 25
   },
   "runtime": {

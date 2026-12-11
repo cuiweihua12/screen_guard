@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import queue
 import sys
@@ -19,13 +20,10 @@ from typing import Callable, List, Optional, Sequence
 
 from . import winwin
 from .config import app_dir, default_config_path, load_config
-from .decision import DecisionParams, Event, GuardStateMachine
+from .decision import Event, GuardStateMachine, params_from_dict
 from .detector import create_detector, filter_boxes
 
 LOG = logging.getLogger("screen_guard")
-
-# --simulate 默认喂的模拟序列：先安全，再连续出现人脸，再恢复安全
-DEFAULT_SIMULATE_SEQUENCE = [0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 
 class ScreenGuard:
@@ -35,7 +33,7 @@ class ScreenGuard:
         self.detector_cfg = config["detector"]
         self.action_cfg = config["action"]
         self.runtime_cfg = config["runtime"]
-        self.sm = GuardStateMachine(DecisionParams(**config["decision"]))
+        self.sm = GuardStateMachine(params_from_dict(config.get("decision")))
         self.detector = None
         self.simulate_faces = list(simulate_faces) if simulate_faces is not None else None
         self._stop = threading.Event()
@@ -148,16 +146,24 @@ class ScreenGuard:
             LOG.info("视线离开屏幕 → 解除工作模式")
             self._action_queue.put(self._restore_original)
 
+    def _idea_keywords(self):
+        return self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
+
+    def _exclude_keywords(self):
+        return self.action_cfg.get("exclude_title_keywords", [])
+
     def _find_idea_window(self):
-        keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
-        win = winwin.find_idea_window(keywords)
+        keywords = self._idea_keywords()
+        exclude = self._exclude_keywords()
+        win = winwin.find_idea_window(keywords, exclude)
         if win is not None:
             return win
         # 可见窗口里没有，再连隐藏窗口/其它虚拟桌面找一次
-        return winwin.find_idea_window_anywhere(keywords)
+        return winwin.find_idea_window_anywhere(keywords, exclude)
 
     def _activate_idea(self) -> None:
-        keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
+        keywords = self._idea_keywords()
+        exclude = self._exclude_keywords()
         timeout = float(self.action_cfg.get("launch_timeout_sec", 25))
 
         # 1) 已有 IDEA 窗口（含最小化）→ 直接激活，绝不重复启动 exe。
@@ -177,8 +183,7 @@ class ScreenGuard:
                     LOG.info("配置路径不可用，已自动找到 IDEA：%s", exe)
                 LOG.info("IDEA 未运行，正在启动：%s", exe)
                 if winwin.launch_program(exe):
-                    self._launched_by_us = True
-                    win = winwin.wait_for_idea_window(keywords, timeout)
+                    win = winwin.wait_for_idea_window(keywords, timeout, exclude)
             else:
                 LOG.warning(
                     "没找到 idea64.exe（配置的路径也不存在：%s）。"
@@ -208,14 +213,32 @@ class ScreenGuard:
             LOG.warning("没能把 IDEA 切到前台：%s", result.reason)
             return
 
+        # 5) 复核：切到前台的必须真的是可用的 IDEA 主窗口。
+        #    历史 bug：企业屏幕水印层（透明覆盖窗口）寄宿在 idea64.exe 进程里，
+        #    凭"进程命中"被选中，切过去屏幕上毫无变化，看着就是"没切成功"。
+        confirmed, reason = winwin.check_foreground(win.hwnd)
+        if not confirmed:
+            LOG.warning(
+                "切到的窗口不是可用的 IDEA 主窗口：%s（标题=%s，类名=%s）。"
+                "已跳过本次切换，不动你当前的窗口",
+                reason, win.title or "(无标题)", win.cls or "?",
+            )
+            return
+
         self._prev_hwnd = prev
         if self.action_cfg.get("minimize_original") and self._prev_hwnd \
-                and self._prev_hwnd != win.hwnd:
+                and self._prev_hwnd != win.hwnd \
+                and not winwin.is_overlay_hwnd(self._prev_hwnd):
             winwin.minimize_window(self._prev_hwnd)
-        LOG.info("已切到 IntelliJ IDEA：%s", win.title or "(无标题窗口)")
+        LOG.info("已切到 IntelliJ IDEA：%s（类名 %s）",
+                 win.title or "(无标题窗口)", win.cls or "?")
 
     def _restore_original(self) -> None:
         if not self.action_cfg.get("restore_on_clear") or not self._prev_hwnd:
+            self._prev_hwnd = 0
+            return
+        # 原窗口若是透明覆盖层，恢复它没有意义（屏幕上看不到任何变化）
+        if winwin.is_overlay_hwnd(self._prev_hwnd):
             self._prev_hwnd = 0
             return
         result = winwin.force_foreground(self._prev_hwnd)
@@ -299,7 +322,7 @@ class ScreenGuard:
         return 0
 
     def _run_simulated(self) -> int:
-        sequence = list(self.simulate_faces or DEFAULT_SIMULATE_SEQUENCE)
+        sequence = list(self.simulate_faces) if self.simulate_faces else self._simulate_sequence()
         step = 0.25
         LOG.info("模拟模式：不接摄像头、不操作窗口，只演示判定逻辑")
         for index, faces in enumerate(sequence):
@@ -308,6 +331,33 @@ class ScreenGuard:
                      index * step, faces, self.sm.state, event.value)
         LOG.info("模拟结束")
         return 0
+
+    def _simulate_sequence(self):
+        """按当前阈值自动生成模拟序列。
+
+        顺序：安全 → 连续命中（触发）→ 短暂丢失（喝水/遮眼级别，**不应**解除）→ 彻底离开（解除）。
+        各段帧数由 trigger_sec / clear_sec 算出（按帧配置时退回 trigger_frames / clear_frames），
+        所以无论 min_faces 配成 1 还是 2，--simulate 都能完整走一遍"触发 → 解除"，
+        在没有摄像头的环境里也能自检判定逻辑。
+        """
+        params = self.sm.params
+        step = 0.25            # 模拟帧间隔（秒），等价 4 fps
+        faces_on = max(1, int(params.min_faces))
+
+        def frames_for(seconds: float) -> int:
+            return max(2, int(math.ceil(max(0.0, float(seconds)) / step)) + 2)
+
+        trigger_span = max(float(params.trigger_sec or 0.0),
+                           float(params.trigger_frames or 0) * step)
+        clear_span = max(float(params.clear_sec or 0.0),
+                         float(params.clear_frames or 0) * step)
+
+        sequence = [0] * 3                                 # 开局安全
+        sequence += [faces_on] * frames_for(trigger_span)   # 连续命中 → 触发
+        sequence += [0] * 2                                 # 约 0.5 秒瞬时丢失，不该解除
+        sequence += [faces_on] * 2                          # 脸又回来了
+        sequence += [0] * frames_for(clear_span)            # 彻底离开 → 解除
+        return sequence
 
 
 def _log_file_path() -> str:
@@ -425,10 +475,12 @@ def run_diagnose(config) -> int:
                            "请右键 screen_guard.exe → 以管理员身份运行" % pid)
 
     # 3) 可见窗口匹配
-    visible = winwin.find_idea_window(keywords)
-    anywhere = winwin.find_idea_window_anywhere(keywords)
+    exclude = config["action"].get("exclude_title_keywords", [])
+    visible = winwin.find_idea_window(keywords, exclude)
+    anywhere = winwin.find_idea_window_anywhere(keywords, exclude)
     if visible is not None:
-        _safe_print("[IDEA窗口] 已找到可切换窗口：%s" % visible.title)
+        _safe_print("[IDEA窗口] 已找到可切换窗口：%s（类名 %s）" % (
+            visible.title or "(无标题)", visible.cls or "?"))
     elif anywhere is not None:
         problems += 1
         _safe_print("[IDEA窗口] 只有隐藏/其它虚拟桌面里才有窗口：%s"
@@ -440,15 +492,30 @@ def run_diagnose(config) -> int:
         _safe_print("[IDEA窗口] 进程在跑，但枚举不到任何属于它的窗口。"
                     "多为权限不一致（见上），或窗口标题/关键字不匹配")
 
-    # 4) 标题关键字对照
-    _safe_print("[关键字]  当前配置：%s" % keywords)
-    idea_titled = [w for w in winwin.enumerate_windows(include_hidden=True)
-                   if "idea" in (w.title or "").lower() or w.exe.lower() in winwin.IDEA_PROCESS_NAMES]
+    # 4) 透明覆盖层（企业屏幕水印）排除情况
+    idea_related = [
+        w for w in winwin.enumerate_windows(include_hidden=True)
+        if "idea" in (w.title or "").lower() or w.exe.lower() in winwin.IDEA_PROCESS_NAMES
+    ]
+    overlays = [w for w in idea_related if winwin.is_overlay_window(w, exclude)]
+    if overlays:
+        _safe_print("[覆盖层] 以下 IDEA 进程内的窗口是透明覆盖层/屏幕水印，已自动排除：")
+        for w in overlays[:5]:
+            _safe_print("             pid=%-6s 类名=%-26s 标题=%s"
+                        % (w.pid, (w.cls or "?")[:26], w.title or "(空)"))
+        _safe_print("           它常常是企业管控软件注入的水印层，切它屏幕上没有反应，"
+                    "排除后才会切到真正的代码窗口")
+    else:
+        _safe_print("[覆盖层] 未发现 IDEA 进程内的透明覆盖窗口")
+
+    # 5) 标题关键字对照
+    _safe_print("[关键字]  当前配置：%s（排除：%s）" % (keywords, exclude or "无"))
+    idea_titled = idea_related
     if idea_titled:
         _safe_print("           枚举到的 IDEA 相关窗口：")
         for w in idea_titled[:10]:
-            _safe_print("             pid=%-6s exe=%-12s 最小化=%-5s 标题=%s"
-                        % (w.pid, w.exe or "?", w.iconic, w.title or "(空)"))
+            _safe_print("             pid=%-6s exe=%-12s 类名=%-24s 最小化=%-5s 标题=%s"
+                        % (w.pid, w.exe or "?", (w.cls or "?")[:24], w.iconic, w.title or "(空)"))
     else:
         _safe_print("[关键字]  没枚举到任何 IDEA 相关窗口（可用 --list-windows 看全部标题）")
 
@@ -570,10 +637,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.list_windows:
         windows = winwin.enumerate_windows(include_hidden=False)
+        exclude = config["action"].get("exclude_title_keywords", [])
         for w in windows:
             tag = "  [前台]" if w.foreground else ("  [最小化]" if w.iconic else "")
-            _safe_print("%10d  pid=%-6s %-14s%s %s" % (
-                w.hwnd, w.pid, (w.exe or "?")[:14], tag, w.title))
+            if winwin.is_overlay_window(w, exclude):
+                tag += "  [覆盖层/水印，已排除]"
+            _safe_print("%10d  pid=%-6s %-16s %-26s%s %s" % (
+                w.hwnd, w.pid, (w.exe or "?")[:16], (w.cls or "?")[:26], tag, w.title))
         if not windows:
             _safe_print("（未找到窗口，或当前不在 Windows 环境）")
         return 0
@@ -596,7 +666,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     guard = ScreenGuard(config)
     if args.simulate:
-        guard.simulate_faces = DEFAULT_SIMULATE_SEQUENCE
         return guard._run_simulated()
     return guard.run()
 
