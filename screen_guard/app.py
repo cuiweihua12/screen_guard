@@ -43,13 +43,44 @@ class ScreenGuard:
 
     # ---------------- 摄像头 ----------------
     def _open_camera(self, cv2):
+        """打开摄像头：把几种后端和设备号都试一遍。
+
+        Windows 上不同机器可用的后端差别很大（MSMF 经常打不开而 DSHOW 可以），
+        只试一种会直接导致"打不开摄像头"并退出。
+        """
         index = int(self.camera_cfg.get("index", 0))
-        cap = cv2.VideoCapture(index)
-        if not cap.isOpened():
-            return None
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.camera_cfg.get("width", 640)))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.camera_cfg.get("height", 480)))
-        return cap
+        width = float(self.camera_cfg.get("width", 640))
+        height = float(self.camera_cfg.get("height", 480))
+
+        backends = []
+        for name in ("CAP_DSHOW", "CAP_MSMF"):
+            if hasattr(cv2, name):
+                backends.append((name, getattr(cv2, name)))
+        backends.append(("默认", None))
+
+        indices = [index] + [i for i in (1, 2) if i != index]
+        for idx in indices:
+            for name, backend in backends:
+                cap = None
+                try:
+                    cap = cv2.VideoCapture(idx) if backend is None else cv2.VideoCapture(idx, backend)
+                    if not cap or not cap.isOpened():
+                        raise RuntimeError("打不开设备")
+                    ok, _frame = cap.read()
+                    if not ok:
+                        raise RuntimeError("读不到画面")
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                    LOG.info("摄像头已打开：index=%s，backend=%s", idx, name)
+                    return cap
+                except Exception as exc:  # noqa: BLE001
+                    LOG.debug("尝试 index=%s backend=%s 失败：%s", idx, name, exc)
+                    if cap is not None:
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+        return None
 
     # ---------------- 预览 ----------------
     def _draw_preview(self, cv2, frame, boxes) -> None:

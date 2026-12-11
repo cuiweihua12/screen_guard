@@ -10,8 +10,39 @@ create_detector("auto") 会优先用 mediapipe，装不上自动退回 haar。
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
+
+CASCADE_FILENAME = "haarcascade_frontalface_default.xml"
+
+
+def find_cascade_path() -> Optional[str]:
+    """定位人脸分类器文件。
+
+    打包成 exe 后，只有"随程序一起打进去的自带副本"是可靠的：
+    opencv wheel 里的 cv2/data/*.xml 经常收不进 PyInstaller 产物，
+    程序就会在加载分类器这一步失败、刚启动即退出。
+    这里按 自带副本 -> opencv 包目录 -> exe 解压目录 的顺序逐个探测。
+    """
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", CASCADE_FILENAME),
+    ]
+    try:
+        import cv2
+
+        if getattr(cv2, "data", None) is not None:
+            candidates.append(os.path.join(cv2.data.haarcascades, CASCADE_FILENAME))
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "screen_guard", "data", CASCADE_FILENAME))
+        candidates.append(os.path.join(meipass, "cv2", "data", CASCADE_FILENAME))
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
 
 
 @dataclass
@@ -50,16 +81,20 @@ class HaarFaceDetector(FaceDetector):
     def __init__(self, scale_factor: float = 1.1, min_neighbors: int = 5, min_size: int = 40):
         import cv2
 
-        cascade_path = os.path.join(
-            cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
-        )
+        cascade_path = find_cascade_path()
+        if not cascade_path:
+            raise RuntimeError(
+                "找不到人脸分类器文件 %s；请确认 screen_guard/data 下的该文件已随程序打包"
+                % CASCADE_FILENAME
+            )
         self._cv2 = cv2
         self.scale_factor = scale_factor
         self.min_neighbors = min_neighbors
         self.min_size = min_size
+        self.cascade_path = cascade_path
         self._cascade = cv2.CascadeClassifier(cascade_path)
         if self._cascade.empty():
-            raise RuntimeError("无法加载 Haar 分类器文件：%s" % cascade_path)
+            raise RuntimeError("分类器文件已找到但加载失败：%s" % cascade_path)
 
     def detect(self, frame) -> List[FaceBox]:
         gray = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)

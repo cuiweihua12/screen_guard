@@ -17,18 +17,35 @@ ONE_FILE = os.environ.get("SG_ONE_FILE", "1").strip() != "0"
 # UPX 压缩在 Windows 上会破坏 OpenCV 等自带的 DLL，是"双击闪退"的常见根因，务必关掉
 USE_UPX = False
 
+binaries = []
 datas = []
-# 把 OpenCV 自带的 Haar 人脸分类器一并打进去，避免运行时找不到 xml
+
+# 1) 随包自带的人脸分类器。打包成 exe 后，这是唯一可靠的位置：
+#    opencv wheel 里的 cv2/data/haarcascade_*.xml 经常会漏收，导致运行时
+#    加载分类器失败、程序刚启动就退出。
+_own_cascade = os.path.join(
+    SPECPATH, "screen_guard", "data", "haarcascade_frontalface_default.xml"
+)
+if os.path.exists(_own_cascade):
+    datas.append((_own_cascade, "screen_guard/data"))
+
+# 2) opencv 自带的分类器目录，能收集就一并带上作为兜底
 try:
     import cv2
 
-    _cascade = os.path.join(
-        cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
-    )
-    if os.path.exists(_cascade):
-        datas.append((_cascade, "cv2/data"))
+    _cv2_data_dir = cv2.data.haarcascades
+    if os.path.isdir(_cv2_data_dir):
+        for _name in os.listdir(_cv2_data_dir):
+            datas.append((os.path.join(_cv2_data_dir, _name), "cv2/data"))
 except Exception:
     pass
+
+# 3) cv2 依赖、但 PyInstaller 有时不自动收集的 C++ 运行库
+_sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+for _dll in ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll"):
+    _dll_path = os.path.join(_sys_root, "System32", _dll)
+    if os.path.exists(_dll_path):
+        binaries.append((_dll_path, "."))
 
 # pywin32 是动态导入的，PyInstaller 静态分析扫不到，必须显式声明
 hiddenimports = [
@@ -59,7 +76,7 @@ excludes = [
 a = Analysis(
     ["run_screen_guard.py"],
     pathex=[SPECPATH],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
