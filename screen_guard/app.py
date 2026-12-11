@@ -262,12 +262,16 @@ def run_selftest() -> int:
         nonlocal ok
         try:
             value = func()
-            print("  [OK]   %s: %s" % (label, value))
+            _safe_print("  [OK]   %s: %s" % (label, value))
         except Exception as exc:  # noqa: BLE001
             ok = False
-            print("  [FAIL] %s: %s" % (label, exc))
+            _safe_print("  [FAIL] %s: %s" % (label, exc))
 
-    print("screen_guard 自检")
+    _safe_print("screen_guard 自检")
+    _safe_print("  标准输出：encoding=%s errors=%s type=%s" % (
+        getattr(sys.stdout, "encoding", "?"),
+        getattr(sys.stdout, "errors", "?"),
+        type(sys.stdout).__name__))
     _report("Python", lambda: sys.version.split()[0])
     _report("平台", lambda: sys.platform)
     _report("打包运行", lambda: getattr(sys, "frozen", False))
@@ -283,7 +287,7 @@ def run_selftest() -> int:
     ).HaarFaceDetector().name)
     _report("窗口操作模块", lambda: "IS_WINDOWS=%s" % winwin.IS_WINDOWS)
 
-    print("自检结果：%s" % ("全部通过" if ok else "存在失败项"))
+    _safe_print("自检结果：%s" % ("全部通过" if ok else "存在失败项"))
     return 0 if ok else 1
 
 
@@ -300,19 +304,66 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_output_safe() -> None:
-    """控制台编码可能与中文提示不匹配（例如英文区域的 Windows 是 cp1252），
-    让 stdout/stderr 遇到无法编码的字符时替换而不是抛异常中断程序。
+def force_utf8_stdio() -> None:
+    """把标准输出/错误改成 UTF-8 且遇到无法编码的字符就替换。
+
+    Windows 上控制台或管道的默认编码常是 cp936 / cp1252 之类，且 stdout 的错误
+    处理器是 strict——程序一打印中文就会抛 UnicodeEncodeError 并直接退出，
+    表现就是"双击后闪退"。这里先尝试原地重配，没真正生效再用底层 buffer 重新包一层。
     """
-    for stream in (sys.stdout, sys.stderr):
+    import io
+
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        # 原地重配未必生效，确认编码真的是 utf-8，否则用 buffer 重新包
+        try:
+            enc = str(getattr(stream, "encoding", "") or "").replace("-", "").lower()
+            if enc != "utf8":
+                buffer = getattr(stream, "buffer", None)
+                if buffer is not None:
+                    setattr(
+                        sys,
+                        name,
+                        io.TextIOWrapper(
+                            buffer,
+                            encoding="utf-8",
+                            errors="replace",
+                            line_buffering=True,
+                        ),
+                    )
+        except Exception:
+            pass
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
+
+def _safe_print(text: str = "") -> None:
+    """打印失败也不抛异常；实在不行退化成纯 ASCII 输出。"""
+    try:
+        print(text)
+    except Exception:
+        try:
+            sys.stdout.write(
+                str(text).encode("ascii", "replace").decode("ascii") + "\n"
+            )
         except Exception:
             pass
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    _make_output_safe()
+    force_utf8_stdio()
     args = build_arg_parser().parse_args(argv)
 
     cfg_path = args.config or default_config_path()
@@ -320,7 +371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = load_config(args.config)
 
     level_name = str(config["runtime"].get("log_level", "INFO")).upper()
-    handlers = [logging.StreamHandler()]
+    handlers = [logging.StreamHandler(sys.stdout)]
     log_path = _log_file_path()
     if log_path:
         try:
@@ -356,9 +407,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_windows:
         windows = winwin.list_visible_windows()
         for hwnd, title in windows:
-            print("%10d  %s" % (hwnd, title))
+            _safe_print("%10d  %s" % (hwnd, title))
         if not windows:
-            print("（未找到窗口，或当前不在 Windows 环境）")
+            _safe_print("（未找到窗口，或当前不在 Windows 环境）")
         return 0
 
     guard = ScreenGuard(config)

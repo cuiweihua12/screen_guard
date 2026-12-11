@@ -3,11 +3,17 @@
 直接用 `python run_screen_guard.py` 也能运行，等同于 `python -m screen_guard`。
 PyInstaller 需要一个顶层脚本作为入口，见 screen_guard.spec。
 
-这个入口额外做了两件事，专为 exe 排查问题：
-1) 任何未捕获异常都追加写进 exe 同目录的 screen_guard_crash.log；
-2) 如果是双击运行且程序异常结束，暂停等一次按键，避免窗口一闪而过。
+这个入口额外做了几件事，专为 exe 稳定运行与排错：
+1) 强制把标准输出/错误设为 UTF-8 且遇到无法编码的字符就替换。
+   Windows 上控制台/管道的默认编码常是 cp936、cp1252 之类，且 stdout 的错误
+   处理器是 strict，程序一打印中文就会抛 UnicodeEncodeError 并立刻退出，
+   表现就是"双击后闪退"。这一步是必需的；
+2) 任何未捕获异常都**先**写进 screen_guard_crash.log，再打印，保证即使打印
+   本身也失败，日志仍留得下来；
+3) 异常结束时暂停一会儿，避免控制台窗口一闪而过看不到报错。
 """
 
+import io
 import os
 import sys
 import time
@@ -20,33 +26,84 @@ def _app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def _write_crash_log(text: str) -> None:
-    try:
-        path = os.path.join(_app_dir(), "screen_guard_crash.log")
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(text.rstrip() + "\n\n")
-    except Exception:
-        pass
-
-
-def _make_output_safe() -> None:
-    """让 stdout/stderr 遇到无法编码的字符时替换而不是抛异常。
-
-    打包成 exe 后，控制台编码由系统区域设置决定：中文 Windows 一般是 GBK，
-    英文或其它区域可能是 cp1252。程序里有中文提示，编码一旦不匹配，
-    print 会直接抛 UnicodeEncodeError 把程序打断。
-    """
-    for stream in (sys.stdout, sys.stderr):
+def _force_utf8_stdio() -> None:
+    """把标准输出/错误改成 UTF-8 且容错，中文打印永不因此崩溃。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
         try:
-            stream.reconfigure(errors="replace")
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        # 原地重配未必生效，确认编码真的是 utf-8，否则用 buffer 重新包一层
+        try:
+            enc = str(getattr(stream, "encoding", "") or "").replace("-", "").lower()
+            if enc != "utf8":
+                buffer = getattr(stream, "buffer", None)
+                if buffer is not None:
+                    setattr(
+                        sys,
+                        name,
+                        io.TextIOWrapper(
+                            buffer,
+                            encoding="utf-8",
+                            errors="replace",
+                            line_buffering=True,
+                        ),
+                    )
+        except Exception:
+            pass
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
         except Exception:
             pass
 
 
+def _safe_print(text: str = "") -> None:
+    """打印失败也不抛异常（控制台句柄异常、编码异常等）。"""
+    try:
+        print(text)
+    except Exception:
+        try:
+            sys.stdout.write(
+                str(text).encode("ascii", "replace").decode("ascii") + "\n"
+            )
+        except Exception:
+            pass
+
+
+def _write_crash_log(text: str) -> None:
+    for base in (_app_dir(), None):
+        try:
+            if base is None:
+                import tempfile
+
+                base = tempfile.gettempdir()
+            path = os.path.join(base, "screen_guard_crash.log")
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(text.rstrip() + "\n\n")
+            return
+        except Exception:
+            continue
+
+
 def _run() -> int:
-    _make_output_safe()
-    _write_crash_log("===== 启动 %s（pid=%d） =====" % (
-        time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
+    _force_utf8_stdio()
+
+    _write_crash_log(
+        "===== 启动 %s（pid=%d，控制台编码=%s/%s） ====="
+        % (
+            time.strftime("%Y-%m-%d %H:%M:%S"),
+            os.getpid(),
+            getattr(sys.stdout, "encoding", "?"),
+            getattr(sys.stdout, "errors", "?"),
+        )
+    )
 
     try:
         interactive = bool(sys.stdin) and sys.stdin.isatty()
@@ -66,20 +123,23 @@ def _run() -> int:
             code = 1 if raw else 0
     except BaseException:
         text = "===== 未捕获异常 =====\n" + traceback.format_exc()
-        print(text)
+        # 先落盘再打印：即使打印失败，日志也已保存
         _write_crash_log(text)
+        _safe_print(text)
         code = 1
 
     if code != 0:
-        print("\n程序异常结束，返回码 %d。" % code)
-        print("详细信息已写入：%s" % os.path.join(_app_dir(), "screen_guard_crash.log"))
+        _write_crash_log("===== 异常结束，返回码 %d =====" % code)
+        _safe_print("\n程序异常结束，返回码 %d。" % code)
+        _safe_print(
+            "详细信息已写入：%s" % os.path.join(_app_dir(), "screen_guard_crash.log")
+        )
         if interactive:
             try:
                 input("按回车键关闭窗口…")
             except Exception:
                 time.sleep(15)
         else:
-            # 无法交互时也停留一会儿，避免窗口一闪而过看不到报错
             time.sleep(15)
     return code
 
