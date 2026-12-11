@@ -109,23 +109,41 @@ python -m screen_guard --list-windows
 然后按 `action.idea_title_keywords` 里的关键字去匹配（只要标题**包含**关键字就能找到，
 不区分大小写）。
 
-## 调参
+## 调参（每个参数往哪调、会怎样）
 
-打开 `config.json` 改，改完重启程序：
+用记事本打开 `config.json`，改完**保存并重启程序**生效。所有数值都不用动代码。
 
-| 配置项 | 作用 |
-| --- | --- |
-| `camera.index` | 摄像头编号，多摄像头时改这里 |
-| `detector.region` | 关注区域 `[x1, y1, x2, y2]`，归一化坐标，只统计区域中心点落在此处的人脸 |
-| `detector.min_face_width_ratio` | 人脸宽度至少占画面宽的比例，调大 = 只认靠得近的脸 |
-| `decision.min_faces` | 一帧里几张脸才算"有人" |
-| `decision.trigger_frames` | 连续几帧命中才切换（调大更迟钝但更不易误触） |
-| `decision.clear_frames` | 连续几帧没脸才解除 |
-| `decision.cooldown_sec` | 解除后多久内不再触发，防止抖动 |
-| `action.idea_exe` | IDEA 启动程序路径，找不到已开窗口时用它启动 |
-| `action.idea_title_keywords` | 用来定位 IDEA 窗口的关键字 |
-| `action.minimize_original` | 切换前是否最小化原窗口 |
-| `action.restore_on_clear` | 解除告警后是否恢复原窗口 |
+### 一、想让它更省电 / 电脑更轻松
+
+| 配置项 | 默认 | 往小调 | 往大调 |
+| --- | --- | --- | --- |
+| `camera.fps` | 3 | 更省电、发热更低，但反应变慢；最低建议 2 | 反应更快，CPU 占用升高，一般不用超过 5 |
+| `camera.width`/`height` | 320/240 | 降到 160/120 更省，但小脸更容易漏 | 升到 640/480 看得更远更准，占用约翻 4 倍 |
+| `detector.haar.min_size` | 20 | 能认出更小、更远的脸，但更容易误报 | 只认近处的大脸，远处路过的人被忽略 |
+
+### 二、想让它更准（减少误切 / 漏切）
+
+| 配置项 | 默认 | 出问题时怎么调 |
+| --- | --- | --- |
+| `decision.min_faces` | 2 | **本人在镜头前时**保持 2（出现第二张脸才切）；用外接显示器、拍不到自己时改成 1 |
+| `detector.min_face_width_ratio` | 0.08 | **误切**（身后远处有人就触发）→ 调到 0.12~0.15；**漏切**（人凑近了没反应）→ 调到 0.05 |
+| `decision.trigger_frames` | 2 | 一晃而过就误切 → 调到 3~4（更迟钝、更稳）；觉得反应慢 → 保持 2 |
+| `decision.clear_frames` | 3 | 人走开后迟迟不恢复 → 调到 2；恢复太急、画面抖一下就切回 → 调到 4~5 |
+| `decision.cooldown_sec` | 6 | 模式来回横跳 → 调到 10~15；想立刻再触发 → 调到 2~3 |
+| `detector.region` | 全屏 | 只盯座位正前方可收窄，如只看画面中间 60%：`[0.2, 0.1, 0.8, 0.9]`（顺序 左、上、右、下，0~1） |
+
+> 最省事的调参方式：运行 `screen_guard.exe --preview`，画面上会画出它认出的人脸框和当前状态，
+> 边调 `min_face_width_ratio` / `region` 边看效果，调好了再关掉预览正式用。
+
+### 三、切换动作相关
+
+| 配置项 | 默认 | 说明 |
+| --- | --- | --- |
+| `action.idea_exe` | 空（自动搜索） | 只有 IDEA **没开**、需要程序帮你启动时才用；留空即可自动找。IDEA 已开着时切窗口根本不读它 |
+| `action.idea_title_keywords` | `["IntelliJ IDEA"]` | 按标题找窗口的关键字，一般不用改；程序现在**优先按进程名 idea64.exe 找**，标题怎么变都能命中 |
+| `action.minimize_original` | true | 切到 IDEA 时是否顺手把原来的窗口最小化；只想把 IDEA 顶上来、原窗口留着就改成 false |
+| `action.restore_on_clear` | true | 人走开后是否自动切回原来的窗口；不想要"自动切回"就改成 false |
+| `action.launch_timeout_sec` | 25 | 冷启动 IDEA 时等窗口出现的最长秒数；机器特别慢、IDEA 启动超过 25 秒才需要调大 |
 
 ### 当前预设：常驻低占用档
 
@@ -158,25 +176,27 @@ python -m screen_guard --list-windows
 ## 调试命令
 
 ```bat
-python -m screen_guard --preview        预览摄像头画面与人脸框，方便看阈值合不合适
-python -m screen_guard --simulate       不接摄像头、不切窗口，只打印判定过程
-python -m screen_guard --list-windows   列出可见窗口标题
-python test_decision.py                 跑判定逻辑自测
+screen_guard.exe --diag            一键诊断"为什么切不到 IDEA"（进程/窗口/权限），最常用
+screen_guard.exe --preview         预览摄像头画面与人脸框，方便看阈值合不合适
+screen_guard.exe --simulate        不接摄像头、不切窗口，只打印判定过程
+screen_guard.exe --list-windows    列出全部窗口：句柄、进程名、是否最小化/前台、标题
+screen_guard.exe --find-idea       打印自动搜索到的 idea64.exe 路径
+screen_guard.exe --selftest        检查依赖、摄像头检测模型、窗口模块能否加载
 ```
 
-打包成 exe 后，把命令里的 `python -m screen_guard` 换成 `screen_guard.exe` 即可，例如
-`screen_guard.exe --list-windows`、`screen_guard.exe --simulate`。
+源码运行时把 `screen_guard.exe` 换成 `python -m screen_guard`。
 
 ## 常见问题
 
-- **检测到了但没切过去**：多半是 `idea_title_keywords` 不匹配。先 `--list-windows` 看真实标题。
-- **切不到 IDEA**：IDEA 以管理员身份运行时，脚本若以普通权限运行会被 Windows 前台规则拦下，
-  让两边权限一致（都普通、或都管理员）即可。
+- **任务栏只闪一下、IDEA 没到前台**：90% 是权限不一致——IDEA 以管理员运行、本程序没有。
+  跑 `--diag` 会直接标出，然后**右键 screen_guard.exe → 以管理员身份运行**即可。
+- **日志反复"正在启动 IntelliJ IDEA"又找不到窗口**：新版已修复——IDEA 在运行时只激活、不再重复启动；
+  仍出现就跑 `--diag`，看是权限问题还是窗口在别的虚拟桌面。
+- **检测到了但没切过去**：先 `screen_guard.exe --diag`，再用 `--list-windows` 确认 IDEA 的进程名和标题。
 - **误触发**（身后没人也切）：调大 `min_face_width_ratio`、增大 `trigger_frames`、缩小 `region`。
-- **该切没切**（人来了没反应）：调小 `haar.min_size`，或改 `decision.min_faces`，建议先 `--preview` 观察。
-- **摄像头打不开**：确认没被其它程序（微信、钉钉、会议软件）占用。
-- **打包成 exe 后切不了 IDEA**：检查两点——打包时没把 `screen_guard.spec` 里 `hiddenimports` 的 pywin32 那几项删掉；
-  以及 exe 同目录下有没有你改好的 `config.json`（自动生成的那份是默认配置，`idea_exe` 是占位路径，必须改）。
+- **该切没切**（人来了没反应）：调小 `haar.min_size`，或把 `decision.min_faces` 改成 1，建议先 `--preview` 观察。
+- **摄像头打不开**：确认没被其它程序（视频会议、相机应用）占用；语音会议不占摄像头，不受影响。
+- **程序异常退出**：exe 同目录会留下 `screen_guard_crash.log`，把它发出来即可定位。
 
 ## 目录结构
 

@@ -11,10 +11,11 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import queue
 import sys
 import threading
 import time
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 from . import winwin
 from .config import app_dir, default_config_path, load_config
@@ -102,67 +103,107 @@ class ScreenGuard:
         except Exception as exc:  # headless 版 opencv 不带 GUI
             LOG.warning("预览窗口不可用：%s", exc)
 
-    # ---------------- 事件处理 ----------------
+    # ---------------- 事件处理（单线程动作队列） ----------------
+    def _start_action_worker(self) -> None:
+        thread = threading.Thread(target=self._action_worker_loop, daemon=True)
+        thread.start()
+
+    def _action_worker_loop(self) -> None:
+        while True:
+            task = self._action_queue.get()
+            if task is None:
+                return
+            try:
+                task()
+            except Exception as exc:  # noqa: BLE001 动作线程不能崩
+                LOG.warning("执行窗口动作时出错：%s", exc, exc_info=True)
+            finally:
+                self._action_queue.task_done()
+
     def _handle_event(self, event: Event) -> None:
         if event == Event.ENTER_ALERT:
             LOG.warning("检测到有人在看屏幕 → 切到工作模式")
-            threading.Thread(target=self._on_enter_alert, daemon=True).start()
+            self._action_queue.put(self._activate_idea)
         elif event == Event.EXIT_ALERT:
             LOG.info("视线离开屏幕 → 解除工作模式")
-            threading.Thread(target=self._on_exit_alert, daemon=True).start()
+            self._action_queue.put(self._restore_original)
 
-    def _on_enter_alert(self) -> None:
-        if not self._action_lock.acquire(blocking=False):
-            return
-        try:
-            keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
-            hwnd = winwin.find_window_by_keywords(keywords)
+    def _find_idea_window(self):
+        keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
+        win = winwin.find_idea_window(keywords)
+        if win is not None:
+            return win
+        # 可见窗口里没有，再连隐藏窗口/其它虚拟桌面找一次
+        return winwin.find_idea_window_anywhere(keywords)
 
-            if not hwnd:
-                configured = self.action_cfg.get("idea_exe", "")
-                exe = winwin.find_idea_exe(configured)
-                if exe:
-                    if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(
-                            os.path.abspath(configured)):
-                        LOG.info("配置路径不可用，已自动找到 IDEA：%s", exe)
-                    LOG.info("正在启动 IntelliJ IDEA…")
-                    if winwin.launch_program(exe):
-                        hwnd = winwin.wait_for_window(
-                            keywords, float(self.action_cfg.get("launch_timeout_sec", 25))
-                        )
-                else:
-                    LOG.warning(
-                        "没找到 idea64.exe（配置的路径也不存在：%s）。"
-                        "请在本机打开一次 IDEA（窗口在就能直接切换），"
-                        "或用 --find-idea 排查路径",
-                        configured or "（空）",
-                    )
+    def _activate_idea(self) -> None:
+        keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
+        timeout = float(self.action_cfg.get("launch_timeout_sec", 25))
 
-            if hwnd:
-                # 只有确定能切到 IDEA 时，才最小化当前窗口，避免启动失败还把原窗口藏掉
-                self._prev_hwnd = winwin.get_foreground_window()
-                if self.action_cfg.get("minimize_original") and self._prev_hwnd:
-                    winwin.minimize_window(self._prev_hwnd)
-                winwin.force_foreground(hwnd)
-                LOG.info("已切到 IntelliJ IDEA：%s", winwin.get_window_title(hwnd))
+        # 1) 已有 IDEA 窗口（含最小化）→ 直接激活，绝不重复启动 exe。
+        win = self._find_idea_window()
+
+        # 2) 没找到窗口，但 idea64.exe 进程在跑：窗口可能在别的虚拟桌面，
+        #    或程序权限不够枚举不到。再启动 exe 只会让任务栏闪，直接报原因。
+        running = winwin.find_idea_processes()
+
+        if win is None and not running:
+            # 3) 进程也不在：才真正启动一次 IDEA
+            configured = self.action_cfg.get("idea_exe", "")
+            exe = winwin.find_idea_exe(configured)
+            if exe:
+                if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(
+                        os.path.abspath(configured)):
+                    LOG.info("配置路径不可用，已自动找到 IDEA：%s", exe)
+                LOG.info("IDEA 未运行，正在启动：%s", exe)
+                if winwin.launch_program(exe):
+                    self._launched_by_us = True
+                    win = winwin.wait_for_idea_window(keywords, timeout)
             else:
                 LOG.warning(
-                    "没找到 IntelliJ IDEA 窗口，请检查 config.json 里的 "
-                    "idea_exe 和 idea_title_keywords（可用 --list-windows 查看标题）"
+                    "没找到 idea64.exe（配置的路径也不存在：%s）。"
+                    "请先手动打开一次 IDEA，或用 --diag 排查",
+                    configured or "（空）",
                 )
-        finally:
-            self._action_lock.release()
 
-    def _on_exit_alert(self) -> None:
-        if not self._action_lock.acquire(blocking=False):
+        if win is None:
+            if running:
+                pids = ", ".join(
+                    "pid=%s(%s)" % (pid, name) for pid, name in list(running.items())[:3]
+                )
+                LOG.warning(
+                    "IDEA 正在运行（%s）但枚举不到它的窗口，无法自动切前台。"
+                    "常见原因：① IDEA 以管理员身份运行、本程序没有；"
+                    "② 窗口在其它虚拟桌面。先跑 screen_guard.exe --diag 确认",
+                    pids,
+                )
+            else:
+                LOG.warning("启动后仍没找到 IDEA 窗口，请运行 screen_guard.exe --diag 排查")
             return
-        try:
-            if self.action_cfg.get("restore_on_clear") and self._prev_hwnd:
-                if winwin.force_foreground(self._prev_hwnd):
-                    LOG.info("已恢复原窗口：%s", winwin.get_window_title(self._prev_hwnd))
+
+        # 4) 先激活 IDEA，成功后才最小化当前窗口（失败就不动用户窗口）
+        prev = winwin.get_foreground_window()
+        result = winwin.force_foreground(win.hwnd)
+        if not result.ok:
+            LOG.warning("没能把 IDEA 切到前台：%s", result.reason)
+            return
+
+        self._prev_hwnd = prev
+        if self.action_cfg.get("minimize_original") and self._prev_hwnd \
+                and self._prev_hwnd != win.hwnd:
+            winwin.minimize_window(self._prev_hwnd)
+        LOG.info("已切到 IntelliJ IDEA：%s", win.title or "(无标题窗口)")
+
+    def _restore_original(self) -> None:
+        if not self.action_cfg.get("restore_on_clear") or not self._prev_hwnd:
             self._prev_hwnd = 0
-        finally:
-            self._action_lock.release()
+            return
+        result = winwin.force_foreground(self._prev_hwnd)
+        if result.ok:
+            LOG.info("已恢复原窗口：%s", winwin.get_window_title(self._prev_hwnd))
+        else:
+            LOG.info("未恢复原窗口：%s", result.reason)
+        self._prev_hwnd = 0
 
     # ---------------- 主循环 ----------------
     def run(self) -> int:
@@ -193,6 +234,7 @@ class ScreenGuard:
 
         fps = float(self.camera_cfg.get("fps", 8.0)) or 8.0
         interval = 1.0 / fps
+        self._start_action_worker()
         LOG.info("开始监控（%.1f fps），按 Ctrl+C 退出", fps)
 
         try:
@@ -296,6 +338,14 @@ def run_selftest() -> int:
         "screen_guard.detector", fromlist=["HaarFaceDetector"]
     ).HaarFaceDetector().name)
     _report("窗口操作模块", lambda: "IS_WINDOWS=%s" % winwin.IS_WINDOWS)
+
+    def _snapshot_report() -> str:
+        all_procs = winwin.snapshot_processes()
+        idea_procs = winwin.find_idea_processes()
+        return "共 %d 个进程，IDEA 进程 %d 个" % (len(all_procs), len(idea_procs))
+
+    _report("进程快照", _snapshot_report)
+    _report("当前是否管理员", lambda: str(winwin.current_is_elevated()))
     _report("IDEA 路径", lambda: (
         lambda p: p if p else "未找到（IDEA 已打开时仍可按窗口标题切换）")(
         winwin.find_idea_exe(load_config(default_config_path())["action"].get("idea_exe", ""))
@@ -315,8 +365,77 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--simulate", action="store_true", help="模拟模式：不接摄像头、不切窗口")
     parser.add_argument("--list-windows", action="store_true", help="列出可见窗口标题，确认 IDEA 关键字")
     parser.add_argument("--find-idea", action="store_true", help="查找本机 idea64.exe 的真实路径")
+    parser.add_argument("--diag", action="store_true", help="诊断：为什么切不到 IDEA（进程/窗口/权限）")
     parser.add_argument("--selftest", action="store_true", help="自检：检查依赖与检测器能否正常加载")
     return parser
+
+
+def run_diagnose(config) -> int:
+    """一键排查"检测到了却切不过去"：进程在不在、窗口枚举得到吗、权限一致吗。"""
+    keywords = config["action"].get("idea_title_keywords", ["IntelliJ IDEA"])
+    configured = str(config["action"].get("idea_exe", ""))
+    problems = 0
+
+    _safe_print("======== screen_guard 切换诊断 ========")
+
+    # 1) 本程序权限
+    self_elev = winwin.current_is_elevated()
+    _safe_print("[本程序] 管理员权限：%s" % self_elev)
+
+    # 2) IDEA 进程
+    procs = winwin.find_idea_processes()
+    if not procs:
+        problems += 1
+        _safe_print("[IDEA进程] 没有发现 idea64.exe / idea.exe 在运行")
+        found = winwin.find_idea_exe(configured)
+        _safe_print("           配置路径：%s" % (configured or "（空）"))
+        _safe_print("           自动搜索：%s" % (found or "没找到 idea64.exe"))
+    else:
+        _safe_print("[IDEA进程] 正在运行：%s" % ", ".join(
+            "pid=%s(%s)" % (pid, name) for pid, name in procs.items()))
+        # 逐个进程判断权限是否与本程序不一致
+        for pid in procs:
+            elev = winwin.process_is_elevated(pid)
+            if elev is True and self_elev is False:
+                problems += 1
+                _safe_print("           ⚠ pid=%s 是管理员权限，本程序不是——"
+                           "这就是只能闪任务栏、切不到前台的原因。"
+                           "请右键 screen_guard.exe → 以管理员身份运行" % pid)
+
+    # 3) 可见窗口匹配
+    visible = winwin.find_idea_window(keywords)
+    anywhere = winwin.find_idea_window_anywhere(keywords)
+    if visible is not None:
+        _safe_print("[IDEA窗口] 已找到可切换窗口：%s" % visible.title)
+    elif anywhere is not None:
+        problems += 1
+        _safe_print("[IDEA窗口] 只有隐藏/其它虚拟桌面里才有窗口：%s"
+                    "（标题=%s，最小化=%s）" % (
+                        anywhere.hwnd, anywhere.title or "(空)", anywhere.iconic))
+        _safe_print("           请把 IDEA 窗口挪到当前桌面后再试")
+    elif procs:
+        problems += 1
+        _safe_print("[IDEA窗口] 进程在跑，但枚举不到任何属于它的窗口。"
+                    "多为权限不一致（见上），或窗口标题/关键字不匹配")
+
+    # 4) 标题关键字对照
+    _safe_print("[关键字]  当前配置：%s" % keywords)
+    idea_titled = [w for w in winwin.enumerate_windows(include_hidden=True)
+                   if "idea" in (w.title or "").lower() or w.exe.lower() in winwin.IDEA_PROCESS_NAMES]
+    if idea_titled:
+        _safe_print("           枚举到的 IDEA 相关窗口：")
+        for w in idea_titled[:10]:
+            _safe_print("             pid=%-6s exe=%-12s 最小化=%-5s 标题=%s"
+                        % (w.pid, w.exe or "?", w.iconic, w.title or "(空)"))
+    else:
+        _safe_print("[关键字]  没枚举到任何 IDEA 相关窗口（可用 --list-windows 看全部标题）")
+
+    _safe_print("=======================================")
+    if problems:
+        _safe_print("发现 %d 个问题，按上面的 ⚠ 提示处理" % problems)
+    else:
+        _safe_print("未发现明显问题，触发时应能正常切换")
+    return 0 if not problems else 1
 
 
 def force_utf8_stdio() -> None:
@@ -428,12 +547,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_selftest()
 
     if args.list_windows:
-        windows = winwin.list_visible_windows()
-        for hwnd, title in windows:
-            _safe_print("%10d  %s" % (hwnd, title))
+        windows = winwin.enumerate_windows(include_hidden=False)
+        for w in windows:
+            tag = "  [前台]" if w.foreground else ("  [最小化]" if w.iconic else "")
+            _safe_print("%10d  pid=%-6s %-14s%s %s" % (
+                w.hwnd, w.pid, (w.exe or "?")[:14], tag, w.title))
         if not windows:
             _safe_print("（未找到窗口，或当前不在 Windows 环境）")
         return 0
+
+    if args.diag:
+        return run_diagnose(config)
 
     if args.find_idea:
         configured = str(config["action"].get("idea_exe", ""))

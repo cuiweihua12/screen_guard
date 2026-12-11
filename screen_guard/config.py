@@ -45,7 +45,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "action": {
         "idea_title_keywords": ["IntelliJ IDEA"],
-        "idea_exe": "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe",
+        # 留空 = 自动搜索 idea64.exe；自动搜不到时再填完整路径。
+        # 注意：IDEA 已经开着时，程序按"进程名 + 窗口标题"直接激活，根本不会用到这个路径。
+        "idea_exe": "",
         "minimize_original": True,
         "restore_on_clear": True,
         "launch_timeout_sec": 25,

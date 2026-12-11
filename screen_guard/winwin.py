@@ -10,12 +10,16 @@ import os
 import subprocess
 import sys
 import time
-from typing import List, Optional, Sequence
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
 
 IS_WINDOWS = sys.platform.startswith("win")
 
+IDEA_PROCESS_NAMES = ("idea64.exe", "idea.exe")
+
 if IS_WINDOWS:
     import ctypes
+    from ctypes import wintypes
 
     import win32api
     import win32con
@@ -23,11 +27,145 @@ if IS_WINDOWS:
     import win32process
 
     _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
+    _advapi32 = ctypes.windll.advapi32
 else:  # pragma: no cover - 非 Windows 分支
     ctypes = None  # type: ignore
+    wintypes = None  # type: ignore
     win32api = win32con = win32gui = win32process = None  # type: ignore
-    _user32 = None
+    _user32 = _kernel32 = _advapi32 = None
 
+
+# ---------------------------------------------------------------------------
+# 基础数据类型
+# ---------------------------------------------------------------------------
+
+@dataclass
+class WindowInfo:
+    """一个顶层窗口的关键信息。"""
+
+    hwnd: int
+    title: str
+    pid: int
+    exe: str = ""
+    iconic: bool = False          # 是否最小化
+    foreground: bool = False      # 是否当前前台窗口
+
+
+@dataclass
+class ActivateResult:
+    ok: bool
+    reason: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 进程快照（Toolhelp32）：拿 PID -> 进程名。低权限进程也能看到高权限进程名。
+# ---------------------------------------------------------------------------
+
+if IS_WINDOWS:
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+
+def snapshot_processes() -> Dict[int, str]:
+    """返回 {pid: 进程映像名}，如 {1234: 'idea64.exe'}。
+
+    用 Toolhelp32 快照而不是 tasklist 命令：不需要弹黑窗，
+    且普通权限就能读到高权限进程的名字（只是读不到完整路径）。
+    """
+    if not IS_WINDOWS:
+        return {}
+    TH32CS_SNAPPROCESS = 0x00000002
+    try:
+        snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return {}
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        result: Dict[int, str] = {}
+        if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                result[int(entry.th32ProcessID)] = entry.szExeFile
+                if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+        _kernel32.CloseHandle(snap)
+        return result
+    except Exception:
+        return {}
+
+
+def find_idea_processes() -> Dict[int, str]:
+    """返回正在运行的 IDEA 主进程 {pid: exe名}。"""
+    return {
+        pid: name
+        for pid, name in snapshot_processes().items()
+        if name.lower() in IDEA_PROCESS_NAMES
+    }
+
+
+# ---------------------------------------------------------------------------
+# 权限判断
+# ---------------------------------------------------------------------------
+
+def current_is_elevated() -> Optional[bool]:
+    """当前进程是否以管理员权限运行；查不到返回 None。"""
+    if not IS_WINDOWS:
+        return None
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return None
+
+
+def process_is_elevated(pid: int) -> Optional[bool]:
+    """指定进程是否以管理员权限运行；查不到（权限不足/进程已退出）返回 None。"""
+    if not IS_WINDOWS or not pid:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x0008
+    TokenElevation = 20
+    try:
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            token = wintypes.HANDLE()
+            if not _advapi32.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(token)):
+                return None
+            try:
+                elevation = wintypes.DWORD()
+                returned = wintypes.DWORD()
+                ok = _advapi32.GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    ctypes.byref(elevation),
+                    ctypes.sizeof(elevation),
+                    ctypes.byref(returned),
+                )
+                return bool(elevation.value) if ok else None
+            finally:
+                _kernel32.CloseHandle(token)
+        finally:
+            _kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 窗口枚举与匹配
+# ---------------------------------------------------------------------------
 
 def get_foreground_window() -> int:
     if not IS_WINDOWS:
@@ -47,41 +185,108 @@ def get_window_title(hwnd: int) -> str:
         return ""
 
 
-def find_window_by_keywords(keywords: Sequence[str]) -> int:
-    """按标题关键字找窗口，关键字在列表里越靠前优先级越高。"""
+def _window_pid(hwnd: int) -> int:
+    try:
+        _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+        return int(pid)
+    except Exception:
+        return 0
+
+
+def enumerate_windows(include_hidden: bool = False) -> List[WindowInfo]:
+    """枚举顶层窗口。默认只含系统认为"可见"的（最小化也算可见）。
+
+    include_hidden=True 时连 SW_HIDE / 位于其它虚拟桌面的窗口也列出，
+    专门用于诊断"IDEA 在跑却找不到窗口"的情况。
+    """
     if not IS_WINDOWS:
-        return 0
-
-    keywords = [k for k in keywords if k]
-    if not keywords:
-        return 0
-
-    best_hwnd = 0
-    best_rank = len(keywords) + 1
+        return []
+    procs = snapshot_processes()
+    foreground = get_foreground_window()
+    results: List[WindowInfo] = []
 
     def _callback(hwnd, _extra):
-        nonlocal best_hwnd, best_rank
         try:
-            if not win32gui.IsWindowVisible(hwnd):
+            if not include_hidden and not win32gui.IsWindowVisible(hwnd):
                 return
             title = win32gui.GetWindowText(hwnd)
-            if not title:
+            if not include_hidden and not title:
                 return
-            low = title.lower()
-            for rank, keyword in enumerate(keywords):
-                if keyword.lower() in low:
-                    if rank < best_rank:
-                        best_rank = rank
-                        best_hwnd = hwnd
-                    break
+            pid = _window_pid(hwnd)
+            results.append(
+                WindowInfo(
+                    hwnd=int(hwnd),
+                    title=title or "",
+                    pid=pid,
+                    exe=procs.get(pid, ""),
+                    iconic=bool(win32gui.IsIconic(hwnd)),
+                    foreground=(int(hwnd) == foreground),
+                )
+            )
         except Exception:
             return
 
     try:
         win32gui.EnumWindows(_callback, None)
     except Exception:
-        return 0
-    return int(best_hwnd)
+        return []
+    return results
+
+
+def _match_idea_window(
+    windows: Sequence[WindowInfo],
+    keywords: Sequence[str],
+) -> Optional[WindowInfo]:
+    """从窗口列表里挑出最该切到前台的 IDEA 窗口。
+
+    两条命中通道，任一即可：
+      A. 窗口所属进程名是 idea64.exe / idea.exe（最可靠，标题怎么变都能命中）；
+      B. 窗口标题包含配置的关键字（兜底其它发行版/改名场景）。
+    优先级：非最小化 > 最小化；进程命中 > 仅标题命中；当前前台窗口降权
+    （它本来就在前台，没必要再"切"一次）。
+    """
+    kws = [k.lower() for k in keywords if k] or ["intellij idea"]
+    best: Optional[WindowInfo] = None
+    best_score = -1
+
+    for win in windows:
+        is_idea_proc = win.exe.lower() in IDEA_PROCESS_NAMES
+        title_hit = any(k in win.title.lower() for k in kws)
+        if not is_idea_proc and not title_hit:
+            continue
+        score = 0
+        if is_idea_proc:
+            score += 100
+        if title_hit:
+            score += 20
+        if not win.iconic:
+            score += 40
+        if win.foreground:
+            score -= 1000
+        if score > best_score:
+            best_score = score
+            best = win
+    return best
+
+
+def find_idea_window(keywords: Sequence[str]) -> Optional[WindowInfo]:
+    """在可见窗口（含最小化）中找 IDEA 主窗口。"""
+    if not IS_WINDOWS:
+        return None
+    return _match_idea_window(enumerate_windows(include_hidden=False), keywords)
+
+
+def find_idea_window_anywhere(keywords: Sequence[str]) -> Optional[WindowInfo]:
+    """连隐藏窗口/其它虚拟桌面一起找，仅用于诊断与最后一搏。"""
+    if not IS_WINDOWS:
+        return None
+    return _match_idea_window(enumerate_windows(include_hidden=True), keywords)
+
+
+def find_window_by_keywords(keywords: Sequence[str]) -> int:
+    """旧接口：按标题关键字找窗口句柄，找不到返回 0。"""
+    win = find_idea_window(keywords)
+    return win.hwnd if win else 0
 
 
 def is_minimized(hwnd: int) -> bool:
@@ -103,29 +308,62 @@ def minimize_window(hwnd: int) -> bool:
         return False
 
 
-def force_foreground(hwnd: int) -> bool:
+# ---------------------------------------------------------------------------
+# 前台激活
+# ---------------------------------------------------------------------------
+
+def force_foreground(hwnd: int) -> ActivateResult:
     """把窗口拉到前台并抢到焦点。
 
-    Windows 默认不允许后台进程抢焦点，这里用两步绕开：
-    1）先模拟一次 Alt 按键，让系统认为"用户正在交互"，临时放开前台权限；
-    2）用 AttachThreadInput 把当前线程挂到前台窗口所在线程的消息队列上。
+    Windows 默认不允许后台进程抢焦点（前台锁定），权限不一致时还有 UIPI
+    拦截。这里按经验把能用的手段依次上：
+      1) 最小化的先还原；
+      2) 短暂置顶再取消置顶（topmost 闪提）；
+      3) 模拟一次 Alt，让系统认为"用户在交互"，临时放开前台权限；
+      4) AttachThreadInput 把本线程挂到当前前台线程的输入队列，
+         使 SetForegroundWindow 合法化，再 BringWindowToTop + SetForegroundWindow。
+    最后校验前台是否真的变了；没变就把最可能的原因带回去给上层提示。
     """
     if not IS_WINDOWS or not hwnd:
-        return False
+        return ActivateResult(False, "非 Windows 环境")
     try:
+        # 1) 还原最小化
         if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            try:
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                time.sleep(0.08)
+            except Exception:
+                pass
 
+        # 2) topmost 闪提（不激活，只把窗口拍到 Z 序顶部）
+        try:
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            _user32.SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            _user32.SetWindowPos(
+                hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
+        # 3) 模拟 Alt 解除前台锁定
         try:
             win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
             win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
         except Exception:
             pass
 
+        # 4) 挂接前台线程输入队列
         foreground = win32gui.GetForegroundWindow()
-        fg_thread = win32process.GetWindowThreadProcessId(foreground)[0]
+        fg_thread = win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
         my_thread = win32api.GetCurrentThreadId()
-
         attached = False
         if fg_thread and fg_thread != my_thread:
             try:
@@ -138,8 +376,22 @@ def force_foreground(hwnd: int) -> bool:
                 attached = False
 
         try:
-            win32gui.BringWindowToTop(hwnd)
-            win32gui.SetForegroundWindow(hwnd)
+            try:
+                win32gui.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            try:
+                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            except Exception:
+                pass
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                return ActivateResult(False, "SetForegroundWindow 被拒：%s" % exc)
+            try:
+                win32gui.SetActiveWindow(hwnd)
+            except Exception:
+                pass
         finally:
             if attached:
                 try:
@@ -149,9 +401,26 @@ def force_foreground(hwnd: int) -> bool:
                 except Exception:
                     pass
 
-        return get_foreground_window() == hwnd
-    except Exception:
-        return False
+        time.sleep(0.12)
+        if get_foreground_window() == hwnd:
+            return ActivateResult(True)
+
+        # 没切成功：分析最可能的原因
+        pid = _window_pid(hwnd)
+        target_elev = process_is_elevated(pid)
+        self_elev = current_is_elevated()
+        if target_elev is True and self_elev is False:
+            return ActivateResult(
+                False,
+                "IDEA 以管理员身份运行而本程序没有，系统只允许任务栏闪烁；"
+                "请右键以管理员身份运行 screen_guard",
+            )
+        return ActivateResult(
+            False,
+            "系统拒绝了前台切换（前台锁定）；可尝试以管理员身份运行本程序",
+        )
+    except Exception as exc:
+        return ActivateResult(False, "激活窗口时异常：%s" % exc)
 
 
 def launch_program(exe_path: str) -> bool:
@@ -322,30 +591,21 @@ def find_idea_exe(configured_path: str = "") -> Optional[str]:
     return None
 
 
-def wait_for_window(keywords: Sequence[str], timeout_sec: float, interval: float = 0.5) -> int:
+def wait_for_idea_window(
+    keywords: Sequence[str],
+    timeout_sec: float,
+    interval: float = 0.5,
+) -> Optional[WindowInfo]:
+    """轮询等待 IDEA 窗口出现（冷启动时用）。"""
     deadline = time.time() + max(0.0, timeout_sec)
     while time.time() < deadline:
-        hwnd = find_window_by_keywords(keywords)
-        if hwnd:
-            return hwnd
+        win = find_idea_window(keywords)
+        if win is not None:
+            return win
         time.sleep(interval)
-    return find_window_by_keywords(keywords)
+    return find_idea_window(keywords)
 
 
-def list_visible_windows() -> List[tuple]:
-    """列出一批可见窗口，供调试查看标题。"""
-    if not IS_WINDOWS:
-        return []
-    results: List[tuple] = []
-
-    def _callback(hwnd, _extra):
-        try:
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd)
-                if title:
-                    results.append((hwnd, title))
-        except Exception:
-            return
-
-    win32gui.EnumWindows(_callback, None)
-    return results
+def list_visible_windows() -> List[Tuple[int, str]]:
+    """旧接口：列出可见窗口 (hwnd, 标题)。"""
+    return [(w.hwnd, w.title) for w in enumerate_windows(include_hidden=False)]

@@ -28,7 +28,7 @@
   },
   "action": {
     "idea_title_keywords": ["IntelliJ IDEA"],
-    "idea_exe": "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe",
+    "idea_exe": "",
     "minimize_original": true,
     "restore_on_clear": true,
     "launch_timeout_sec": 25

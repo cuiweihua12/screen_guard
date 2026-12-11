@@ -85,8 +85,8 @@ jobs:
             if (Test-Path $f) { Get-Content $f | Select-String -Pattern "missing module named" | Select-Object -First 60 }
           }
 
-          if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0) {
-            throw "冒烟测试失败： selftest=$c1 simulate=$c2 onedir_selftest=$c3"
+          if ($c1 -ne 0 -or $c2 -ne 0 -or $c3 -ne 0 -or $c4 -ne 0) {
+            throw "冒烟测试失败： selftest=$c1 simulate=$c2 onedir_selftest=$c3 list=$c4"
           }
 
       - name: 上传单文件版
