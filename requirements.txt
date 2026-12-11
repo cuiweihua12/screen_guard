@@ -1,4 +1,8 @@
-opencv-python>=4.8.0
+# 注意：OpenCV 5.x 已移除 cv2.data 与 cv2.CascadeClassifier，
+# 而本程序的人脸检测正是基于 Haar 级联（cv2.CascadeClassifier）。
+# 实测在 5.1.0 下会直接报 "module 'cv2' has no attribute 'CascadeClassifier'"，
+# 因此这里必须锁死在 4.x，不要放开上限。
+opencv-python>=4.8,<5
 numpy>=1.24
 pywin32>=306; platform_system == "Windows"
 
