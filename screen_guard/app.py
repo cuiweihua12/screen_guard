@@ -225,10 +225,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = load_config(args.config)
 
     level_name = str(config["runtime"].get("log_level", "INFO")).upper()
+    handlers = [logging.StreamHandler()]
+    try:
+        handlers.append(
+            logging.FileHandler(
+                os.path.join(app_dir(), "screen_guard.log"), encoding="utf-8"
+            )
+        )
+    except Exception:
+        pass
     logging.basicConfig(
         level=getattr(logging, level_name, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
+        handlers=handlers,
+    )
+    LOG.info(
+        "screen_guard 启动：Python %s / %s / frozen=%s",
+        sys.version.split()[0],
+        sys.platform,
+        getattr(sys, "frozen", False),
     )
 
     if cfg_missing:
