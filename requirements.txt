@@ -1,0 +1,6 @@
+opencv-python>=4.8.0
+numpy>=1.24
+pywin32>=306; platform_system == "Windows"
+
+# 可选后端：更准更快，但要求 64 位 Python 3.9~3.12（3.13 暂时没有官方轮子）
+# mediapipe>=0.10.9

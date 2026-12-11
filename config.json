@@ -1,0 +1,40 @@
+{
+  "camera": {
+    "index": 0,
+    "width": 320,
+    "height": 240,
+    "fps": 3.0,
+    "warmup_frames": 5
+  },
+  "detector": {
+    "backend": "auto",
+    "min_face_width_ratio": 0.08,
+    "region": [0.0, 0.0, 1.0, 1.0],
+    "haar": {
+      "scale_factor": 1.1,
+      "min_neighbors": 5,
+      "min_size": 20
+    },
+    "mediapipe": {
+      "model_selection": 0,
+      "min_detection_confidence": 0.5
+    }
+  },
+  "decision": {
+    "min_faces": 1,
+    "trigger_frames": 2,
+    "clear_frames": 3,
+    "cooldown_sec": 6.0
+  },
+  "action": {
+    "idea_title_keywords": ["IntelliJ IDEA"],
+    "idea_exe": "C:\\Program Files\\JetBrains\\IntelliJ IDEA\\bin\\idea64.exe",
+    "minimize_original": true,
+    "restore_on_clear": true,
+    "launch_timeout_sec": 25
+  },
+  "runtime": {
+    "show_preview": false,
+    "log_level": "INFO"
+  }
+}

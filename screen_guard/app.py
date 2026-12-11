@@ -1,0 +1,260 @@
+"""主程序：摄像头监控 → 判定 → 切换窗口。
+
+运行方式：
+    python -m screen_guard             正常监控
+    python -m screen_guard --preview   开摄像头预览，方便调参
+    python -m screen_guard --simulate  不接摄像头，只演示判定逻辑
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import threading
+import time
+from typing import List, Optional, Sequence
+
+from . import winwin
+from .config import default_config_path, load_config
+from .decision import DecisionParams, Event, GuardStateMachine
+from .detector import create_detector, filter_boxes
+
+LOG = logging.getLogger("screen_guard")
+
+# --simulate 默认喂的模拟序列：先安全，再连续出现人脸，再恢复安全
+DEFAULT_SIMULATE_SEQUENCE = [0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+
+class ScreenGuard:
+    def __init__(self, config, simulate_faces: Optional[Sequence[int]] = None):
+        self.config = config
+        self.camera_cfg = config["camera"]
+        self.detector_cfg = config["detector"]
+        self.action_cfg = config["action"]
+        self.runtime_cfg = config["runtime"]
+        self.sm = GuardStateMachine(DecisionParams(**config["decision"]))
+        self.detector = None
+        self.simulate_faces = list(simulate_faces) if simulate_faces is not None else None
+        self._stop = threading.Event()
+        self._action_lock = threading.Lock()
+        self._prev_hwnd = 0
+
+    # ---------------- 摄像头 ----------------
+    def _open_camera(self, cv2):
+        index = int(self.camera_cfg.get("index", 0))
+        cap = cv2.VideoCapture(index)
+        if not cap.isOpened():
+            return None
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.camera_cfg.get("width", 640)))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.camera_cfg.get("height", 480)))
+        return cap
+
+    # ---------------- 预览 ----------------
+    def _draw_preview(self, cv2, frame, boxes) -> None:
+        for box in boxes:
+            cv2.rectangle(frame, (box.x, box.y), (box.right, box.bottom), (0, 0, 255), 2)
+        color = (0, 0, 255) if self.sm.alert else (0, 200, 0)
+        cv2.putText(
+            frame,
+            "%s  faces=%d" % (self.sm.state, len(boxes)),
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            color,
+            2,
+        )
+        try:
+            cv2.imshow("screen_guard", frame)
+            cv2.waitKey(1)
+        except Exception as exc:  # headless 版 opencv 不带 GUI
+            LOG.warning("预览窗口不可用：%s", exc)
+
+    # ---------------- 事件处理 ----------------
+    def _handle_event(self, event: Event) -> None:
+        if event == Event.ENTER_ALERT:
+            LOG.warning("检测到有人在看屏幕 → 切到工作模式")
+            threading.Thread(target=self._on_enter_alert, daemon=True).start()
+        elif event == Event.EXIT_ALERT:
+            LOG.info("视线离开屏幕 → 解除工作模式")
+            threading.Thread(target=self._on_exit_alert, daemon=True).start()
+
+    def _on_enter_alert(self) -> None:
+        if not self._action_lock.acquire(blocking=False):
+            return
+        try:
+            self._prev_hwnd = winwin.get_foreground_window()
+            if self.action_cfg.get("minimize_original") and self._prev_hwnd:
+                winwin.minimize_window(self._prev_hwnd)
+
+            keywords = self.action_cfg.get("idea_title_keywords", ["IntelliJ IDEA"])
+            hwnd = winwin.find_window_by_keywords(keywords)
+
+            if not hwnd:
+                exe = self.action_cfg.get("idea_exe", "")
+                if winwin.launch_program(exe):
+                    LOG.info("正在启动 IntelliJ IDEA…")
+                    hwnd = winwin.wait_for_window(
+                        keywords, float(self.action_cfg.get("launch_timeout_sec", 25))
+                    )
+                else:
+                    LOG.warning("启动失败：找不到可执行文件 %s", exe)
+
+            if hwnd:
+                winwin.force_foreground(hwnd)
+                LOG.info("已切到 IntelliJ IDEA：%s", winwin.get_window_title(hwnd))
+            else:
+                LOG.warning(
+                    "没找到 IntelliJ IDEA 窗口，请检查 config.json 里的 "
+                    "idea_exe 和 idea_title_keywords（可用 --list-windows 查看标题）"
+                )
+        finally:
+            self._action_lock.release()
+
+    def _on_exit_alert(self) -> None:
+        if not self._action_lock.acquire(blocking=False):
+            return
+        try:
+            if self.action_cfg.get("restore_on_clear") and self._prev_hwnd:
+                if winwin.force_foreground(self._prev_hwnd):
+                    LOG.info("已恢复原窗口：%s", winwin.get_window_title(self._prev_hwnd))
+            self._prev_hwnd = 0
+        finally:
+            self._action_lock.release()
+
+    # ---------------- 主循环 ----------------
+    def run(self) -> int:
+        if self.simulate_faces is not None:
+            return self._run_simulated()
+
+        try:
+            import cv2
+        except ImportError:
+            LOG.error("未安装 opencv-python，请先运行 pip install -r requirements.txt")
+            return 2
+
+        self.detector = create_detector(
+            self.detector_cfg.get("backend", "auto"),
+            self.detector_cfg.get("haar"),
+            self.detector_cfg.get("mediapipe"),
+        )
+        LOG.info("人脸检测后端：%s", self.detector.name)
+
+        cap = self._open_camera(cv2)
+        if cap is None:
+            LOG.error("打不开摄像头（index=%s），请确认设备存在且未被其它程序占用",
+                      self.camera_cfg.get("index", 0))
+            return 3
+
+        for _ in range(int(self.camera_cfg.get("warmup_frames", 5))):
+            cap.read()
+
+        fps = float(self.camera_cfg.get("fps", 8.0)) or 8.0
+        interval = 1.0 / fps
+        LOG.info("开始监控（%.1f fps），按 Ctrl+C 退出", fps)
+
+        try:
+            while not self._stop.is_set():
+                started = time.time()
+                ok, frame = cap.read()
+                if not ok:
+                    time.sleep(interval)
+                    continue
+
+                height, width = frame.shape[:2]
+                boxes = self.detector.detect(frame)
+                boxes = filter_boxes(
+                    boxes,
+                    width,
+                    height,
+                    self.detector_cfg.get("region", [0.0, 0.0, 1.0, 1.0]),
+                    float(self.detector_cfg.get("min_face_width_ratio", 0.0)),
+                )
+                event = self.sm.update(len(boxes), time.time())
+                self._handle_event(event)
+
+                if self.runtime_cfg.get("show_preview"):
+                    self._draw_preview(cv2, frame, boxes)
+
+                elapsed = time.time() - started
+                if elapsed < interval:
+                    time.sleep(interval - elapsed)
+        except KeyboardInterrupt:
+            LOG.info("收到退出信号，停止监控")
+        finally:
+            cap.release()
+            if self.detector:
+                self.detector.close()
+            if self.runtime_cfg.get("show_preview"):
+                try:
+                    cv2.destroyAllWindows()
+                except Exception:
+                    pass
+        return 0
+
+    def _run_simulated(self) -> int:
+        sequence = list(self.simulate_faces or DEFAULT_SIMULATE_SEQUENCE)
+        step = 0.25
+        LOG.info("模拟模式：不接摄像头、不操作窗口，只演示判定逻辑")
+        for index, faces in enumerate(sequence):
+            event = self.sm.update(faces, index * step)
+            LOG.info("t=%5.2fs  人脸数=%d  状态=%-5s  %s",
+                     index * step, faces, self.sm.state, event.value)
+        LOG.info("模拟结束")
+        return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="screen_guard",
+        description="检测到有人看屏幕时，自动切到 IntelliJ IDEA 工作模式",
+    )
+    parser.add_argument("--config", default=None, help="配置文件路径，默认用包目录旁的 config.json")
+    parser.add_argument("--preview", action="store_true", help="显示摄像头预览窗口，便于调参")
+    parser.add_argument("--simulate", action="store_true", help="模拟模式：不接摄像头、不切窗口")
+    parser.add_argument("--list-windows", action="store_true", help="列出可见窗口标题，确认 IDEA 关键字")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    cfg_path = args.config or default_config_path()
+    cfg_missing = not os.path.exists(cfg_path)
+    config = load_config(args.config)
+
+    level_name = str(config["runtime"].get("log_level", "INFO")).upper()
+    logging.basicConfig(
+        level=getattr(logging, level_name, logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    if cfg_missing:
+        LOG.warning(
+            "未找到配置文件 %s，已生成一份默认配置；"
+            "请把里面的 idea_exe 和 idea_title_keywords 改成你自己机器的值",
+            cfg_path,
+        )
+
+    if args.preview:
+        config["runtime"]["show_preview"] = True
+
+    if args.list_windows:
+        windows = winwin.list_visible_windows()
+        for hwnd, title in windows:
+            print("%10d  %s" % (hwnd, title))
+        if not windows:
+            print("（未找到窗口，或当前不在 Windows 环境）")
+        return 0
+
+    guard = ScreenGuard(config)
+    if args.simulate:
+        guard.simulate_faces = DEFAULT_SIMULATE_SEQUENCE
+        return guard._run_simulated()
+    return guard.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
